@@ -64,12 +64,25 @@ interface PersonCreditEntry {
   popularity: number;
 }
 
-export function createTmdbProvider(apiKey: string): DataProvider {
+export function createTmdbProvider(apiKey: string, useProxy = false): DataProvider {
   const mediaCastCache = new Map<string, CastMemberEntry[]>();
   const personCreditsCache = new Map<number, PersonCreditEntry[]>();
   const anchorPoolCache = new Map<FilterMode, MediaItem[]>();
 
   async function tmdbFetch<T>(path: string, params: Record<string, string> = {}): Promise<T> {
+    if (useProxy) {
+      const url = new URL('/api/tmdb', window.location.origin);
+      url.searchParams.set('path', path);
+      for (const [k, v] of Object.entries(params)) {
+        url.searchParams.set(k, v);
+      }
+      const res = await fetch(url.toString());
+      if (!res.ok) {
+        throw new Error(`TMDB proxy error ${res.status}: ${res.statusText}`);
+      }
+      return res.json() as Promise<T>;
+    }
+
     const url = new URL(`${TMDB_BASE}${path}`);
     const isBearer = apiKey.trim().length > 40;
     if (!isBearer) {

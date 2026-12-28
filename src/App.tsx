@@ -45,12 +45,18 @@ function loadHistory(): CompletedRun[] {
   }
 }
 
+const ENV_TMDB_KEY = (import.meta.env.VITE_TMDB_API_KEY as string | undefined) ?? '';
+const USE_SERVER_PROXY = import.meta.env.PROD && !ENV_TMDB_KEY;
+
 export default function App() {
-  const [tmdbKey, setTmdbKey] = useState<string>(() => localStorage.getItem(STORAGE_KEY_TMDB) ?? '');
-  const provider: DataProvider = useMemo(
-    () => (tmdbKey.trim() ? createTmdbProvider(tmdbKey) : demoProvider),
-    [tmdbKey],
+  const [tmdbKey, setTmdbKey] = useState<string>(
+    () => localStorage.getItem(STORAGE_KEY_TMDB) ?? ENV_TMDB_KEY,
   );
+  const provider: DataProvider = useMemo(() => {
+    if (tmdbKey.trim()) return createTmdbProvider(tmdbKey, false);
+    if (USE_SERVER_PROXY) return createTmdbProvider('', true);
+    return demoProvider;
+  }, [tmdbKey]);
 
   const [filter, setFilter] = useState<FilterMode>('all');
   const [loadingPuzzle, setLoadingPuzzle] = useState(true);
@@ -90,8 +96,7 @@ export default function App() {
   const targetTip = targetChain[targetChain.length - 1]?.node;
 
   const currentHops = useMemo(() => {
-    const totalNodes = startChain.length + endChain.length - 2;
-    return Math.ceil(totalNodes / 2);
+    return Math.max(0, startChain.length + endChain.length - 2);
   }, [startChain.length, endChain.length]);
 
   const startNewPuzzle = useCallback(
@@ -220,7 +225,7 @@ export default function App() {
     setErrorMsg(null);
     setHints(null);
 
-    const hops = Math.max(1, Math.floor(fullChain.length / 2));
+    const hops = Math.max(1, fullChain.length - 2);
     const startNode = fullChain[0]?.node;
     const endNode = fullChain[fullChain.length - 1]?.node;
     const run: CompletedRun = {
@@ -371,8 +376,8 @@ export default function App() {
             <span className={`timer-value ${wonChain ? 'won' : ''}`}>{formatTime(elapsedMs)}</span>
           </div>
           <span className="hop-counter">
-            {wonChain ? Math.floor(wonChain.length / 2) : currentHops}{' '}
-            {(wonChain ? Math.floor(wonChain.length / 2) : currentHops) === 1 ? 'hop' : 'hops'}
+            {wonChain ? Math.max(1, wonChain.length - 2) : currentHops}{' '}
+            {(wonChain ? Math.max(1, wonChain.length - 2) : currentHops) === 1 ? 'hop' : 'hops'}
           </span>
         </div>
 
@@ -423,7 +428,7 @@ export default function App() {
         <VictoryOverlay
           chain={wonChain}
           elapsedMs={elapsedMs}
-          hops={Math.max(1, Math.floor(wonChain.length / 2))}
+          hops={Math.max(1, wonChain.length - 2)}
           hintsUsed={hintsUsed}
           onNewPuzzle={() => void startNewPuzzle()}
         />
