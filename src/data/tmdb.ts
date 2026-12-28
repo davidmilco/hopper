@@ -1,0 +1,337 @@
+import type {
+  ChainNode,
+  ConnectionCheckResult,
+  DataProvider,
+  FilterMode,
+  HintSuggestion,
+  MediaItem,
+  PersonItem,
+} from '../types';
+
+const TMDB_BASE = 'https://api.themoviedb.org/3';
+const IMG_BASE = 'https://image.tmdb.org/t/p/w342';
+
+// Exclude Talk (10767), News (10763), Reality (10764), Documentary (99)
+const BANNED_GENRE_IDS = new Set([99, 10763, 10764, 10767]);
+const BANNED_GENRE_PARAM = '99,10763,10764,10767';
+
+function isSelfCredit(character?: string): boolean {
+  if (!character) return false;
+  const c = character.trim().toLowerCase();
+  return (
+    c === 'self' ||
+    c === 'himself' ||
+    c === 'herself' ||
+    c.startsWith('self ') ||
+    c.startsWith('self -') ||
+    c.startsWith('himself ') ||
+    c.startsWith('herself ') ||
+    c.includes('(archive footage)')
+  );
+}
+
+function hasBannedGenre(genreIds?: number[]): boolean {
+  if (!genreIds) return false;
+  return genreIds.some((id) => BANNED_GENRE_IDS.has(id));
+}
+
+function seededRandom(seed: string): () => number {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return () => {
+    h += 0x6d2b79f5;
+    let t = Math.imul(h ^ (h >>> 15), 1 | h);
+    t ^= t + Math.imul(t ^ (t >>> 7), 61 | t);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+interface CastMemberEntry {
+  personId: number;
+  name: string;
+  role: string;
+}
+
+interface PersonCreditEntry {
+  mediaId: string;
+  title: string;
+  mediaType: 'movie' | 'tv';
+  year: string;
+  role: string;
+  popularity: number;
+}
+
+export function createTmdbProvider(apiKey: string): DataProvider {
+  const mediaCastCache = new Map<string, CastMemberEntry[]>();
+  const personCreditsCache = new Map<number, PersonCreditEntry[]>();
+  const anchorPoolCache = new Map<FilterMode, MediaItem[]>();
+
+  async function tmdbFetch<T>(path: string, params: Record<string, string> = {}): Promise<T> {
+    const url = new URL(`${TMDB_BASE}${path}`);
+    const isBearer = apiKey.trim().length > 40;
+    if (!isBearer) {
+      url.searchParams.set('api_key', apiKey.trim());
+    }
+    url.searchParams.set('language', 'en-US');
+    for (const [k, v] of Object.entries(params)) {
+      url.searchParams.set(k, v);
+    }
+
+    const res = await fetch(url.toString(), {
+      headers: isBearer ? { Authorization: `Bearer ${apiKey.trim()}` } : undefined,
+    });
+    if (!res.ok) {
+      throw new Error(`TMDB error ${res.status}: ${res.statusText}`);
+    }
+    return res.json() as Promise<T>;
+  }
+
+  async function loadAnchorPool(filter: FilterMode): Promise<MediaItem[]> {
+    const cached = anchorPoolCache.get(filter);
+    if (cached && cached.length >= 10) return cached;
+
+    const items: MediaItem[] = [];
+    const pages = [1, 2, 3];
+
+    if (filter === 'all' || filter === 'movie') {
+      const results = await Promise.all(
+        pages.map((page) =>
+          tmdbFetch<{ results: Array<Record<string, unknown>> }>('/discover/movie', {
+            sort_by: 'popularity.desc',
+            'vote_count.gte': '2000',
+            without_genres: BANNED_GENRE_PARAM,
+            with_original_language: 'en',
+            page: String(page),
+          }),
+        ),
+      );
+      for (const r of results) {
+        for (const m of r.results ?? []) {
+          const id = Number(m.id);
+          const date = String(m.release_date ?? '');
+          items.push({
+            kind: 'media',
+            id: `movie:${id}`,
+            tmdbId: id,
+            mediaType: 'movie',
+            title: String(m.title ?? ''),
+            year: date ? date.slice(0, 4) : '',
+            posterUrl: m.poster_path ? `${IMG_BASE}${m.poster_path}` : undefined,
+          });
+        }
+      }
+    }
+
+    if (filter === 'all' || filter === 'tv') {
+      const results = await Promise.all(
+        pages.map((page) =>
+          tmdbFetch<{ results: Array<Record<string, unknown>> }>('/discover/tv', {
+            sort_by: 'popularity.desc',
+            'vote_count.gte': '500',
+            without_genres: BANNED_GENRE_PARAM,
+            with_original_language: 'en',
+            page: String(page),
+          }),
+        ),
+      );
+      for (const r of results) {
+        for (const t of r.results ?? []) {
+          const id = Number(t.id);
+          const date = String(t.first_air_date ?? '');
+          items.push({
+            kind: 'media',
+            id: `tv:${id}`,
+            tmdbId: id,
+            mediaType: 'tv',
+            title: String(t.name ?? ''),
+            year: date ? date.slice(0, 4) : '',
+            posterUrl: t.poster_path ? `${IMG_BASE}${t.poster_path}` : undefined,
+          });
+        }
+      }
+    }
+
+    // Deduplicate
+    const unique = Array.from(new Map(items.map((i) => [i.id, i])).values());
+    anchorPoolCache.set(filter, unique);
+    return unique;
+  }
+
+  async function getMediaCast(media: MediaItem): Promise<CastMemberEntry[]> {
+    const cached = mediaCastCache.get(media.id);
+    if (cached) return cached;
+
+    let entries: CastMemberEntry[] = [];
+    if (media.mediaType === 'movie') {
+      const data = await tmdbFetch<{ cast: Array<Record<string, unknown>> }>(
+        `/movie/${media.tmdbId}/credits`,
+      );
+      entries = (data.cast ?? [])
+        .filter((c) => !isSelfCredit(String(c.character ?? '')))
+        .map((c) => ({
+          personId: Number(c.id),
+          name: String(c.name ?? ''),
+          role: String(c.character ?? ''),
+        }));
+    } else {
+      const data = await tmdbFetch<{
+        cast: Array<{ id: number; name: string; roles?: Array<{ character?: string }> }>;
+      }>(`/tv/${media.tmdbId}/aggregate_credits`);
+      entries = (data.cast ?? [])
+        .map((c) => {
+          const role = c.roles?.[0]?.character ?? '';
+          return { personId: Number(c.id), name: String(c.name ?? ''), role };
+        })
+        .filter((c) => !isSelfCredit(c.role));
+    }
+
+    mediaCastCache.set(media.id, entries);
+    return entries;
+  }
+
+  async function getPersonCredits(personId: number): Promise<PersonCreditEntry[]> {
+    const cached = personCreditsCache.get(personId);
+    if (cached) return cached;
+
+    const data = await tmdbFetch<{ cast: Array<Record<string, unknown>> }>(
+      `/person/${personId}/combined_credits`,
+    );
+
+    const entries: PersonCreditEntry[] = [];
+    for (const c of data.cast ?? []) {
+      const mt = c.media_type === 'movie' || c.media_type === 'tv' ? c.media_type : null;
+      if (!mt) continue;
+      if (hasBannedGenre(c.genre_ids as number[] | undefined)) continue;
+      const role = String(c.character ?? '');
+      if (isSelfCredit(role)) continue;
+
+      const id = Number(c.id);
+      const date = String((mt === 'movie' ? c.release_date : c.first_air_date) ?? '');
+      entries.push({
+        mediaId: `${mt}:${id}`,
+        title: String((mt === 'movie' ? c.title : c.name) ?? ''),
+        mediaType: mt,
+        year: date ? date.slice(0, 4) : '',
+        role,
+        popularity: Number(c.popularity ?? 0),
+      });
+    }
+
+    entries.sort((a, b) => b.popularity - a.popularity);
+    personCreditsCache.set(personId, entries);
+    return entries;
+  }
+
+  return {
+    mode: 'tmdb',
+
+    async getPair(filter: FilterMode, seed?: string): Promise<[MediaItem, MediaItem]> {
+      const pool = await loadAnchorPool(filter);
+      if (pool.length < 2) {
+        throw new Error('Not enough titles returned from TMDB.');
+      }
+      const rng = seed ? seededRandom(seed) : Math.random;
+      const idxA = Math.floor(rng() * pool.length);
+      let idxB = Math.floor(rng() * pool.length);
+      while (idxB === idxA) {
+        idxB = Math.floor(rng() * pool.length);
+      }
+      return [pool[idxA], pool[idxB]];
+    },
+
+    async searchPeople(query: string): Promise<PersonItem[]> {
+      if (!query.trim()) return [];
+      const data = await tmdbFetch<{ results: Array<Record<string, unknown>> }>('/search/person', {
+        query: query.trim(),
+        include_adult: 'false',
+      });
+      return (data.results ?? []).slice(0, 8).map((p) => {
+        const kf = Array.isArray(p.known_for)
+          ? (p.known_for as Array<Record<string, unknown>>)
+              .map((k) => String(k.title ?? k.name ?? ''))
+              .filter(Boolean)
+              .slice(0, 2)
+              .join(', ')
+          : undefined;
+        return {
+          kind: 'person',
+          id: `person:${Number(p.id)}`,
+          tmdbId: Number(p.id),
+          name: String(p.name ?? ''),
+          knownFor: kf,
+          profileUrl: p.profile_path ? `${IMG_BASE}${p.profile_path}` : undefined,
+        };
+      });
+    },
+
+    async searchMedia(query: string): Promise<MediaItem[]> {
+      if (!query.trim()) return [];
+      const data = await tmdbFetch<{ results: Array<Record<string, unknown>> }>('/search/multi', {
+        query: query.trim(),
+        include_adult: 'false',
+      });
+      const items: MediaItem[] = [];
+      for (const r of data.results ?? []) {
+        const mt = r.media_type === 'movie' || r.media_type === 'tv' ? r.media_type : null;
+        if (!mt) continue;
+        if (hasBannedGenre(r.genre_ids as number[] | undefined)) continue;
+        const id = Number(r.id);
+        const date = String((mt === 'movie' ? r.release_date : r.first_air_date) ?? '');
+        items.push({
+          kind: 'media',
+          id: `${mt}:${id}`,
+          tmdbId: id,
+          mediaType: mt,
+          title: String((mt === 'movie' ? r.title : r.name) ?? ''),
+          year: date ? date.slice(0, 4) : '',
+          posterUrl: r.poster_path ? `${IMG_BASE}${r.poster_path}` : undefined,
+        });
+        if (items.length >= 8) break;
+      }
+      return items;
+    },
+
+    async checkConnection(a: ChainNode, b: ChainNode): Promise<ConnectionCheckResult> {
+      if (a.kind === b.kind) return { connected: false };
+      const media: MediaItem = a.kind === 'media' ? a : (b as MediaItem);
+      const person: PersonItem = a.kind === 'person' ? a : (b as PersonItem);
+
+      const cast = await getMediaCast(media);
+      const match = cast.find((c) => c.personId === person.tmdbId);
+      if (match) {
+        return { connected: true, role: match.role || undefined };
+      }
+
+      // Fallback check via person's combined credits (catches occasional aggregate discrepancies)
+      const credits = await getPersonCredits(person.tmdbId);
+      const creditMatch = credits.find((c) => c.mediaId === media.id);
+      if (creditMatch) {
+        return { connected: true, role: creditMatch.role || undefined };
+      }
+
+      return { connected: false };
+    },
+
+    async getHints(node: ChainNode, excludeIds: Set<string>): Promise<HintSuggestion[]> {
+      if (node.kind === 'media') {
+        const cast = await getMediaCast(node);
+        return cast
+          .filter((c) => !excludeIds.has(`person:${c.personId}`))
+          .slice(0, 3)
+          .map((c) => ({ label: c.name, sublabel: c.role || undefined }));
+      } else {
+        const credits = await getPersonCredits(node.tmdbId);
+        return credits
+          .filter((c) => !excludeIds.has(c.mediaId))
+          .slice(0, 3)
+          .map((c) => ({
+            label: c.title,
+            sublabel: `${c.mediaType === 'tv' ? 'TV' : 'Film'}${c.year ? ` · ${c.year}` : ''}`,
+          }));
+      }
+    },
+  };
+}
