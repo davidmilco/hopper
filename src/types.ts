@@ -35,6 +35,11 @@ export interface HintSuggestion {
   sublabel?: string;
 }
 
+export interface ChainStep {
+  node: ChainNode;
+  role?: string;
+}
+
 export interface DataProvider {
   mode: 'demo' | 'tmdb';
   getPair(filter: FilterMode, seed?: string): Promise<[MediaItem, MediaItem]>;
@@ -43,6 +48,7 @@ export interface DataProvider {
   searchMedia(query: string): Promise<MediaItem[]>;
   checkConnection(a: ChainNode, b: ChainNode): Promise<ConnectionCheckResult>;
   getHints(node: ChainNode, excludeIds: Set<string>): Promise<HintSuggestion[]>;
+  findBotPath(start: MediaItem, end: MediaItem): Promise<ChainStep[] | null>;
 }
 
 export interface CompletedRun {

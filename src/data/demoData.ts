@@ -1,5 +1,6 @@
 import type {
   ChainNode,
+  ChainStep,
   ConnectionCheckResult,
   DataProvider,
   FilterMode,
@@ -455,5 +456,58 @@ export const demoProvider: DataProvider = {
         .filter(Boolean)
         .map((m) => ({ label: m.title, sublabel: `${m.mediaType === 'tv' ? 'TV' : 'Film'} · ${m.year}` }));
     }
+  },
+
+  async findBotPath(start: MediaItem, end: MediaItem): Promise<ChainStep[] | null> {
+    if (start.id === end.id) return [{ node: start }];
+    const parent = new Map<string, string | null>([[start.id, null]]);
+    const queue: string[] = [start.id];
+
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      if (curr === end.id) break;
+      const isMedia = !curr.startsWith('person:');
+      const neighbors = isMedia
+        ? (mediaToPeople.get(curr) ?? [])
+        : (personToMedia.get(curr) ?? []);
+
+      for (const next of neighbors) {
+        if (!parent.has(next)) {
+          parent.set(next, curr);
+          if (next === end.id) {
+            queue.length = 0;
+            break;
+          }
+          queue.push(next);
+        }
+      }
+    }
+
+    if (!parent.has(end.id)) return null;
+
+    const ids: string[] = [];
+    let cur: string | null | undefined = end.id;
+    while (cur) {
+      ids.push(cur);
+      cur = parent.get(cur);
+    }
+    ids.reverse();
+
+    const steps: ChainStep[] = [];
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      const node: ChainNode | undefined = id.startsWith('person:')
+        ? personById.get(id)
+        : mediaById.get(id);
+      if (!node) return null;
+      let role: string | undefined;
+      if (i > 0) {
+        const prevId = ids[i - 1];
+        const key = id.startsWith('person:') ? `${prevId}|${id}` : `${id}|${prevId}`;
+        role = creditMap.get(key) || undefined;
+      }
+      steps.push({ node, role });
+    }
+    return steps;
   },
 };

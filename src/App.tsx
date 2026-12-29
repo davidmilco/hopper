@@ -594,6 +594,7 @@ export default function App() {
           hops={Math.max(1, wonChain.length - 2)}
           hintsUsed={hintsUsed}
           onNewPuzzle={() => void startNewPuzzle()}
+          onFindBotPath={(start, end) => provider.findBotPath(start, end)}
         />
       ) : (
         <main className={`board ${snappingWin ? 'snapping' : ''}`}>

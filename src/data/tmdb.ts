@@ -1,5 +1,6 @@
 import type {
   ChainNode,
+  ChainStep,
   ConnectionCheckResult,
   DataProvider,
   FilterMode,
@@ -414,6 +415,127 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
             sublabel: `${c.mediaType === 'tv' ? 'TV' : 'Film'}${c.year ? ` · ${c.year}` : ''}`,
           }));
       }
+    },
+
+    async findBotPath(start: MediaItem, end: MediaItem): Promise<ChainStep[] | null> {
+      const [startCast, endCast] = await Promise.all([getMediaCast(start), getMediaCast(end)]);
+      const startFeatured = startCast.filter((c) => c.featured);
+      const endFeatured = endCast.filter((c) => c.featured);
+
+      // Wave 1: Direct 1-hop shared actor
+      const endByPerson = new Map(endFeatured.map((c) => [c.personId, c]));
+      for (const s of startFeatured) {
+        const match = endByPerson.get(s.personId);
+        if (match) {
+          const personNode: PersonItem = {
+            kind: 'person',
+            id: `person:${s.personId}`,
+            tmdbId: s.personId,
+            name: s.name,
+            profileUrl: s.profilePath ? `${IMG_BASE}${s.profilePath}` : undefined,
+          };
+          return [
+            { node: start },
+            { node: personNode, role: s.role || undefined },
+            { node: end, role: match.role || undefined },
+          ];
+        }
+      }
+
+      // Wave 2: 3-hop meet-in-the-middle across top 10 featured actors from each side
+      const topStart = startFeatured.slice(0, 10);
+      const topEnd = endFeatured.slice(0, 10);
+
+      const [startCreditResults, endCreditResults] = await Promise.all([
+        Promise.allSettled(topStart.map((a) => getPersonCredits(a.personId))),
+        Promise.allSettled(topEnd.map((a) => getPersonCredits(a.personId))),
+      ]);
+
+      // Map bridge mediaId -> { startActor, credit }
+      const startBridgeMap = new Map<
+        string,
+        { actor: CastMemberEntry; credit: PersonCreditEntry }
+      >();
+
+      topStart.forEach((actor, idx) => {
+        const res = startCreditResults[idx];
+        if (res.status !== 'fulfilled') return;
+        for (const credit of res.value) {
+          if (credit.mediaId === start.id || credit.mediaId === end.id) continue;
+          if (!startBridgeMap.has(credit.mediaId)) {
+            startBridgeMap.set(credit.mediaId, { actor, credit });
+          }
+        }
+      });
+
+      let bestBridge: {
+        startActor: CastMemberEntry;
+        startCredit: PersonCreditEntry;
+        endActor: CastMemberEntry;
+        endCredit: PersonCreditEntry;
+        popularity: number;
+      } | null = null;
+
+      topEnd.forEach((endActor, idx) => {
+        const res = endCreditResults[idx];
+        if (res.status !== 'fulfilled') return;
+        for (const endCredit of res.value) {
+          if (endCredit.mediaId === start.id || endCredit.mediaId === end.id) continue;
+          const hit = startBridgeMap.get(endCredit.mediaId);
+          if (!hit) continue;
+          if (hit.actor.personId === endActor.personId) continue;
+          if (!bestBridge || endCredit.popularity > bestBridge.popularity) {
+            bestBridge = {
+              startActor: hit.actor,
+              startCredit: hit.credit,
+              endActor,
+              endCredit,
+              popularity: endCredit.popularity,
+            };
+          }
+        }
+      });
+
+      if (!bestBridge) return null;
+
+      const b: {
+        startActor: CastMemberEntry;
+        startCredit: PersonCreditEntry;
+        endActor: CastMemberEntry;
+        endCredit: PersonCreditEntry;
+      } = bestBridge;
+
+      const bridgeIdNum = Number(b.startCredit.mediaId.split(':')[1] ?? 0);
+      const bridgeMedia: MediaItem = {
+        kind: 'media',
+        id: b.startCredit.mediaId,
+        tmdbId: bridgeIdNum,
+        mediaType: b.startCredit.mediaType,
+        title: b.startCredit.title,
+        year: b.startCredit.year,
+      };
+      const startActorNode: PersonItem = {
+        kind: 'person',
+        id: `person:${b.startActor.personId}`,
+        tmdbId: b.startActor.personId,
+        name: b.startActor.name,
+        profileUrl: b.startActor.profilePath ? `${IMG_BASE}${b.startActor.profilePath}` : undefined,
+      };
+      const endActorNode: PersonItem = {
+        kind: 'person',
+        id: `person:${b.endActor.personId}`,
+        tmdbId: b.endActor.personId,
+        name: b.endActor.name,
+        profileUrl: b.endActor.profilePath ? `${IMG_BASE}${b.endActor.profilePath}` : undefined,
+      };
+
+      return [
+        { node: start },
+        { node: startActorNode, role: b.startActor.role || undefined },
+        { node: bridgeMedia, role: b.startCredit.role || undefined },
+        { node: endActorNode, role: b.endCredit.role || undefined },
+        { node: end, role: b.endActor.role || undefined },
+      ];
     },
   };
 }

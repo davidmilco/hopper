@@ -750,6 +750,62 @@ input {
   max-width: 42%;
 }
 
+.chain-section-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--text-dim);
+  margin-bottom: 2px;
+}
+
+.bot-panel {
+  border-radius: 14px;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border: 1px solid var(--border-strong);
+  background: rgba(129, 140, 248, 0.07);
+}
+
+.bot-panel.win {
+  border-color: rgba(52, 211, 153, 0.35);
+  background: rgba(52, 211, 153, 0.08);
+}
+
+.bot-panel.tie {
+  border-color: rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.bot-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.bot-panel.win .bot-header {
+  color: var(--emerald);
+}
+
+.bot-panel.tie .bot-header {
+  color: var(--amber);
+}
+
+.bot-panel.loss .bot-header {
+  color: #a5b4fc;
+}
+
+.bot-trail {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
 /* Pre-game Ready Screen */
 .ready-card {
   background: linear-gradient(180deg, rgba(245, 158, 11, 0.055), var(--bg-elevated) 48%);
