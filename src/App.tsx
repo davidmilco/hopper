@@ -4,11 +4,14 @@ import {
   ArrowUpDown,
   Clock,
   Database,
+  Film,
   History,
   Lightbulb,
   Loader2,
+  Play,
   RefreshCw,
   Search,
+  Tv,
   Undo2,
   X,
 } from 'lucide-react';
@@ -67,7 +70,8 @@ export default function App() {
   const [activeSide, setActiveSide] = useState<'start' | 'end'>('start');
   const [flipCount, setFlipCount] = useState(0);
 
-  // Timer
+  // Timer & Ready gate
+  const [hasStarted, setHasStarted] = useState(false);
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [wonChain, setWonChain] = useState<WinningEntry[] | null>(null);
@@ -110,15 +114,14 @@ export default function App() {
       setHints(null);
       setHintsUsed(0);
       setActiveSide('start');
+      setHasStarted(false);
+      setStartedAt(null);
+      setElapsedMs(0);
 
       try {
         const [startMedia, endMedia] = await nextProvider.getPair(nextFilter);
         setStartChain([{ node: startMedia }]);
         setEndChain([{ node: endMedia }]);
-        const now = Date.now();
-        setStartedAt(now);
-        setElapsedMs(0);
-        setTimeout(() => searchInputRef.current?.focus(), 60);
       } catch (err) {
         setPuzzleError(err instanceof Error ? err.message : 'Failed to load puzzle.');
       } finally {
@@ -133,14 +136,41 @@ export default function App() {
     void startNewPuzzle(filter, provider);
   }, [filter, provider, startNewPuzzle]);
 
-  // Live speedrun timer
+  function handleStartRun() {
+    if (hasStarted || loadingPuzzle) return;
+    setHasStarted(true);
+    setStartedAt(Date.now());
+    setElapsedMs(0);
+    setTimeout(() => searchInputRef.current?.focus(), 60);
+  }
+
+  // Live timer (ticks whole seconds cleanly)
   useEffect(() => {
-    if (!startedAt || wonChain || loadingPuzzle) return;
+    if (!hasStarted || !startedAt || wonChain || loadingPuzzle) return;
     const id = window.setInterval(() => {
       setElapsedMs(Date.now() - startedAt);
-    }, 100);
+    }, 250);
     return () => window.clearInterval(id);
-  }, [startedAt, wonChain, loadingPuzzle]);
+  }, [hasStarted, startedAt, wonChain, loadingPuzzle]);
+
+  // Global Tab shortcut to flip ends immediately during an active run
+  useEffect(() => {
+    if (!hasStarted || wonChain || loadingPuzzle || showSettings || showHistory) return;
+    function onKeyDown(e: KeyboardEvent) {
+      if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        setActiveSide((prev) => (prev === 'start' ? 'end' : 'start'));
+        setFlipCount((c) => c + 1);
+        setQuery('');
+        setResults([]);
+        setErrorMsg(null);
+        setHints(null);
+        setTimeout(() => searchInputRef.current?.focus(), 60);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [hasStarted, wonChain, loadingPuzzle, showSettings, showHistory]);
 
   // Debounced search
   useEffect(() => {
@@ -217,6 +247,9 @@ export default function App() {
   }
 
   function finalizeWin(fullChain: WinningEntry[]) {
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
     const finalMs = startedAt ? Date.now() - startedAt : elapsedMs;
     setElapsedMs(finalMs);
     setWonChain(fullChain);
@@ -425,6 +458,48 @@ export default function App() {
             Try Again
           </button>
         </div>
+      ) : !hasStarted && startChain[0]?.node.kind === 'media' && endChain[0]?.node.kind === 'media' ? (
+        <motion.section
+          className="ready-card"
+          initial={{ opacity: 0, y: 10 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.2 }}
+        >
+          <span className="ready-kicker">Next Connection</span>
+          <h2 className="ready-heading">Ready to bridge these two?</h2>
+
+          <div className="ready-teasers">
+            {[
+              { label: 'Start', item: startChain[0].node },
+              { label: 'Finish', item: endChain[0].node },
+            ].map(({ label, item }, i) => (
+              <div key={label} style={{ display: 'contents' }}>
+                {i === 1 && <span className="ready-bridge">↔</span>}
+                <div className="teaser-tile">
+                  <div className="teaser-poster">
+                    {item.posterUrl ? (
+                      <img src={item.posterUrl} alt="" aria-hidden="true" />
+                    ) : item.mediaType === 'tv' ? (
+                      <Tv size={22} color="#636878" />
+                    ) : (
+                      <Film size={22} color="#636878" />
+                    )}
+                  </div>
+                  <span className="teaser-label">{label}</span>
+                  <span className="teaser-hint">
+                    {item.mediaType === 'tv' ? 'TV Series' : 'Film'}
+                    {item.year ? ` · ${item.year}` : ''}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+
+          <button className="primary-btn" onClick={handleStartRun} autoFocus>
+            <Play size={16} fill="currentColor" />
+            Start Run
+          </button>
+        </motion.section>
       ) : wonChain ? (
         <VictoryOverlay
           chain={wonChain}
@@ -546,11 +621,6 @@ export default function App() {
                             setErrorMsg(null);
                           }}
                           onKeyDown={(e) => {
-                            if (e.key === 'Tab' && !query.trim()) {
-                              e.preventDefault();
-                              handleFlip();
-                              return;
-                            }
                             if (e.key === 'ArrowDown' && results.length > 0) {
                               e.preventDefault();
                               setHighlightIdx((i) => (i + 1) % results.length);
@@ -682,10 +752,6 @@ export default function App() {
           })}
         </main>
       )}
-
-      <footer className="footer-note">
-        Connect both titles through shared cast members · Unlimited guesses · Fastest time wins
-      </footer>
 
       {/* Settings Modal */}
       {showSettings && (

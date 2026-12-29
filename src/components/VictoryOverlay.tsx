@@ -1,9 +1,8 @@
 import { useState } from 'react';
 import { motion } from 'framer-motion';
-import { Share2, RefreshCw, Check, Sparkles } from 'lucide-react';
+import { Share2, RefreshCw, Check, Sparkles, Film, Tv, User } from 'lucide-react';
 import type { ChainNode } from '../types';
 import { formatTime } from '../utils/format';
-import { ChainCard } from './ChainCard';
 
 export interface WinningEntry {
   node: ChainNode;
@@ -58,8 +57,11 @@ export function VictoryOverlay({
       transition={{ type: 'spring', stiffness: 320, damping: 26 }}
     >
       <div className="victory-header">
-        <Sparkles size={22} color="#34d399" />
+        <Sparkles size={20} color="#34d399" />
         <h2 className="victory-title">Connected!</h2>
+        <p className="victory-pair">
+          {startName} <span>↔</span> {endName}
+        </p>
         <div className="victory-stats">
           <div className="stat-pill">
             <div className="stat-num">{formatTime(elapsedMs)}</div>
@@ -72,24 +74,6 @@ export function VictoryOverlay({
         </div>
       </div>
 
-      <div className="chain-track">
-        {chain.map((entry, idx) => (
-          <div key={`${entry.node.id}-${idx}`}>
-            {idx > 0 && (
-              <div className="chain-connector" style={{ marginBottom: 6 }}>
-                <div className="connector-line" />
-              </div>
-            )}
-            <ChainCard
-              node={entry.node}
-              role={entry.role}
-              isAnchor={idx === 0 || idx === chain.length - 1}
-              compact
-            />
-          </div>
-        ))}
-      </div>
-
       <div className="victory-actions">
         <button className="secondary-btn" onClick={handleShare}>
           {copied ? <Check size={16} color="#34d399" /> : <Share2 size={16} />}
@@ -99,6 +83,38 @@ export function VictoryOverlay({
           <RefreshCw size={16} />
           Next Puzzle
         </button>
+      </div>
+
+      <div className="victory-chain-scroll">
+        {chain.map((entry, idx) => {
+          const isAnchor = idx === 0 || idx === chain.length - 1;
+          const node = entry.node;
+          return (
+            <div
+              key={`${node.id}-${idx}`}
+              className={`victory-step ${isAnchor ? 'anchor' : ''}`}
+            >
+              <span className="victory-step-icon">
+                {node.kind === 'person' ? (
+                  <User size={13} />
+                ) : node.mediaType === 'tv' ? (
+                  <Tv size={13} />
+                ) : (
+                  <Film size={13} />
+                )}
+              </span>
+              <span className="victory-step-name">
+                {node.kind === 'media' ? node.title : node.name}
+              </span>
+              {node.kind === 'media' && node.year && (
+                <span className="victory-step-meta">{node.year}</span>
+              )}
+              {entry.role && (
+                <span className="victory-step-role">{entry.role}</span>
+              )}
+            </div>
+          );
+        })}
       </div>
     </motion.div>
   );
