@@ -55,6 +55,9 @@ interface CastMemberEntry {
   name: string;
   role: string;
   profilePath?: string;
+  popularity: number;
+  order: number;
+  isVoice: boolean;
   episodeCount?: number;
   featured: boolean;
 }
@@ -65,6 +68,8 @@ interface PersonCreditEntry {
   mediaType: 'movie' | 'tv';
   year: string;
   role: string;
+  isVoice: boolean;
+  isAnimation: boolean;
   popularity: number;
 }
 
@@ -188,19 +193,26 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
       );
       entries = (data.cast ?? [])
         .filter((c) => !isSelfCredit(String(c.character ?? '')))
-        .map((c) => ({
-          personId: Number(c.id),
-          name: String(c.name ?? ''),
-          role: String(c.character ?? ''),
-          profilePath: typeof c.profile_path === 'string' ? c.profile_path : undefined,
-          featured: true,
-        }));
+        .map((c, idx) => {
+          const role = String(c.character ?? '');
+          return {
+            personId: Number(c.id),
+            name: String(c.name ?? ''),
+            role,
+            profilePath: typeof c.profile_path === 'string' ? c.profile_path : undefined,
+            popularity: Number(c.popularity ?? 0),
+            order: typeof c.order === 'number' ? c.order : idx,
+            isVoice: /\bvoice\b/i.test(role),
+            featured: true,
+          };
+        });
     } else {
       const data = await tmdbFetch<{
         cast: Array<{
           id: number;
           name: string;
           profile_path?: string | null;
+          popularity?: number;
           order?: number;
           total_episode_count?: number;
           roles?: Array<{ character?: string; episode_count?: number }>;
@@ -221,13 +233,17 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
       entries = rawCast.map((c, idx) => {
         const eps = c.total_episode_count ?? c.roles?.[0]?.episode_count ?? 1;
         const order = c.order ?? idx;
+        const role = c.roles?.[0]?.character ?? '';
         const featured =
           maxEps <= 12 ? eps >= minEpisodes || order < 10 : eps >= minEpisodes;
         return {
           personId: Number(c.id),
           name: String(c.name ?? ''),
-          role: c.roles?.[0]?.character ?? '',
+          role,
           profilePath: typeof c.profile_path === 'string' ? c.profile_path : undefined,
+          popularity: Number(c.popularity ?? 0),
+          order,
+          isVoice: /\bvoice\b/i.test(role),
           episodeCount: eps,
           featured,
         };
@@ -260,12 +276,15 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
 
       const id = Number(c.id);
       const date = String((mt === 'movie' ? c.release_date : c.first_air_date) ?? '');
+      const genreIds = (c.genre_ids as number[] | undefined) ?? [];
       entries.push({
         mediaId: `${mt}:${id}`,
         title: String((mt === 'movie' ? c.title : c.name) ?? ''),
         mediaType: mt,
         year: date ? date.slice(0, 4) : '',
         role,
+        isVoice: /\bvoice\b/i.test(role),
+        isAnimation: genreIds.includes(16),
         popularity: Number(c.popularity ?? 0),
       });
     }
@@ -422,48 +441,68 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
       const startFeatured = startCast.filter((c) => c.featured);
       const endFeatured = endCast.filter((c) => c.featured);
 
-      // Wave 1: Direct 1-hop shared actor
+      const actorRecognizability = (c: CastMemberEntry) => {
+        const billingBoost = Math.max(0, 15 - c.order) * 2.5;
+        const voicePenalty = c.isVoice ? 0.25 : 1;
+        return (c.popularity + billingBoost) * voicePenalty;
+      };
+
+      // Wave 1: Direct 1-hop shared actor — pick the most recognizable, live-action-preferred star
       const endByPerson = new Map(endFeatured.map((c) => [c.personId, c]));
+      let bestDirect: { s: CastMemberEntry; e: CastMemberEntry; score: number } | null = null;
       for (const s of startFeatured) {
         const match = endByPerson.get(s.personId);
-        if (match) {
-          const personNode: PersonItem = {
-            kind: 'person',
-            id: `person:${s.personId}`,
-            tmdbId: s.personId,
-            name: s.name,
-            profileUrl: s.profilePath ? `${IMG_BASE}${s.profilePath}` : undefined,
-          };
-          return [
-            { node: start },
-            { node: personNode, role: s.role || undefined },
-            { node: end, role: match.role || undefined },
-          ];
+        if (!match) continue;
+        const score = actorRecognizability(s) + actorRecognizability(match);
+        if (!bestDirect || score > bestDirect.score) {
+          bestDirect = { s, e: match, score };
         }
       }
+      if (bestDirect) {
+        const { s, e } = bestDirect;
+        const personNode: PersonItem = {
+          kind: 'person',
+          id: `person:${s.personId}`,
+          tmdbId: s.personId,
+          name: s.name,
+          profileUrl: s.profilePath ? `${IMG_BASE}${s.profilePath}` : undefined,
+        };
+        return [
+          { node: start },
+          { node: personNode, role: s.role || undefined },
+          { node: end, role: e.role || undefined },
+        ];
+      }
 
-      // Wave 2: 3-hop meet-in-the-middle across top 10 featured actors from each side
-      const topStart = startFeatured.slice(0, 10);
-      const topEnd = endFeatured.slice(0, 10);
+      // Wave 2: 3-hop meet-in-the-middle across top 10 most recognizable leads from each side
+      const topStart = [...startFeatured]
+        .sort((a, b) => actorRecognizability(b) - actorRecognizability(a))
+        .slice(0, 10);
+      const topEnd = [...endFeatured]
+        .sort((a, b) => actorRecognizability(b) - actorRecognizability(a))
+        .slice(0, 10);
 
       const [startCreditResults, endCreditResults] = await Promise.all([
         Promise.allSettled(topStart.map((a) => getPersonCredits(a.personId))),
         Promise.allSettled(topEnd.map((a) => getPersonCredits(a.personId))),
       ]);
 
-      // Map bridge mediaId -> { startActor, credit }
+      // Map bridge mediaId -> best { actor, credit } from start side
       const startBridgeMap = new Map<
         string,
-        { actor: CastMemberEntry; credit: PersonCreditEntry }
+        { actor: CastMemberEntry; credit: PersonCreditEntry; actorScore: number }
       >();
 
       topStart.forEach((actor, idx) => {
         const res = startCreditResults[idx];
         if (res.status !== 'fulfilled') return;
+        const aScore = actorRecognizability(actor);
         for (const credit of res.value) {
           if (credit.mediaId === start.id || credit.mediaId === end.id) continue;
-          if (!startBridgeMap.has(credit.mediaId)) {
-            startBridgeMap.set(credit.mediaId, { actor, credit });
+          const creditScore = aScore * (credit.isVoice ? 0.25 : 1);
+          const existing = startBridgeMap.get(credit.mediaId);
+          if (!existing || creditScore > existing.actorScore) {
+            startBridgeMap.set(credit.mediaId, { actor, credit, actorScore: creditScore });
           }
         }
       });
@@ -473,24 +512,37 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
         startCredit: PersonCreditEntry;
         endActor: CastMemberEntry;
         endCredit: PersonCreditEntry;
-        popularity: number;
+        score: number;
       } | null = null;
 
       topEnd.forEach((endActor, idx) => {
         const res = endCreditResults[idx];
         if (res.status !== 'fulfilled') return;
+        const endActorScore = actorRecognizability(endActor);
         for (const endCredit of res.value) {
           if (endCredit.mediaId === start.id || endCredit.mediaId === end.id) continue;
           const hit = startBridgeMap.get(endCredit.mediaId);
           if (!hit) continue;
           if (hit.actor.personId === endActor.personId) continue;
-          if (!bestBridge || endCredit.popularity > bestBridge.popularity) {
+
+          // Score balances recognizable actors + mainstream bridge title, penalizing voice/animation detours
+          const anyVoice =
+            hit.actor.isVoice ||
+            endActor.isVoice ||
+            hit.credit.isVoice ||
+            endCredit.isVoice;
+          const voiceMult = anyVoice ? 0.22 : 1;
+          const animMult = endCredit.isAnimation ? 0.4 : 1;
+          const bridgePop = Math.min(endCredit.popularity, 120);
+          const score = (hit.actorScore + endActorScore + bridgePop * 0.8) * voiceMult * animMult;
+
+          if (!bestBridge || score > bestBridge.score) {
             bestBridge = {
               startActor: hit.actor,
               startCredit: hit.credit,
               endActor,
               endCredit,
-              popularity: endCredit.popularity,
+              score,
             };
           }
         }
