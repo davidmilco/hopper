@@ -439,19 +439,14 @@ export const demoProvider: DataProvider = {
     return { connected: false };
   },
 
-  async getHints(node: ChainNode, excludeIds: Set<string>, playMode = 'standard'): Promise<HintSuggestion[]> {
+  async getHints(node: ChainNode, excludeIds: Set<string>): Promise<HintSuggestion[]> {
     if (node.kind === 'media') {
       const ids = (mediaToPeople.get(node.id) ?? []).filter((id) => !excludeIds.has(id));
       return ids
         .slice(0, 3)
         .map((id) => personById.get(id)!)
         .filter(Boolean)
-        .map((p) => {
-          const role = creditMap.get(`${node.id}|${p.id}`);
-          return playMode === 'roles' && role
-            ? { label: role, sublabel: 'Character' }
-            : { label: p.name, sublabel: role };
-        });
+        .map((p) => ({ label: p.name, sublabel: creditMap.get(`${node.id}|${p.id}`) }));
     } else {
       const ids = (personToMedia.get(node.id) ?? []).filter((id) => !excludeIds.has(id));
       return ids

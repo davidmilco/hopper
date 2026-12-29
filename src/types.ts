@@ -1,6 +1,5 @@
 export type MediaType = 'movie' | 'tv';
 export type FilterMode = 'all' | 'movie' | 'tv';
-export type PlayMode = 'standard' | 'roles';
 
 export interface MediaItem {
   kind: 'media';
@@ -43,7 +42,7 @@ export interface DataProvider {
   searchRolesInMedia(media: MediaItem, query: string): Promise<PersonItem[]>;
   searchMedia(query: string): Promise<MediaItem[]>;
   checkConnection(a: ChainNode, b: ChainNode): Promise<ConnectionCheckResult>;
-  getHints(node: ChainNode, excludeIds: Set<string>, playMode?: PlayMode): Promise<HintSuggestion[]>;
+  getHints(node: ChainNode, excludeIds: Set<string>): Promise<HintSuggestion[]>;
 }
 
 export interface CompletedRun {

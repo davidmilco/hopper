@@ -28,7 +28,6 @@ import type {
   HintSuggestion,
   MediaItem,
   PersonItem,
-  PlayMode,
 } from './types';
 import { formatTime } from './utils/format';
 import { sound } from './utils/sound';
@@ -68,7 +67,6 @@ export default function App() {
   }, [tmdbKey]);
 
   const [filter, setFilter] = useState<FilterMode>('all');
-  const [playMode, setPlayMode] = useState<PlayMode>('standard');
   const [soundEnabled, setSoundEnabled] = useState<boolean>(
     () => localStorage.getItem(STORAGE_KEY_SOUND) !== 'off',
   );
@@ -194,7 +192,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [hasStarted, wonChain, snappingWin, loadingPuzzle, showSettings, showHistory, soundEnabled]);
 
-  // Debounced search (supports Roles mode and Standard Actor+Character Assist)
+  // Debounced search (accepts both Actor and Character names seamlessly)
   useEffect(() => {
     if (!activeTip || wonChain || snappingWin) {
       setResults([]);
@@ -209,26 +207,21 @@ export default function App() {
 
     let cancelled = false;
     setSearching(true);
-    const delay = provider.mode === 'demo' ? 40 : playMode === 'roles' ? 80 : 210;
+    const delay = provider.mode === 'demo' ? 40 : 210;
     const timer = window.setTimeout(async () => {
       try {
         let list: Array<MediaItem | PersonItem> = [];
         if (activeTip.kind === 'media') {
-          if (playMode === 'roles') {
-            list = await provider.searchRolesInMedia(activeTip, trimmed);
-          } else {
-            // Standard mode: Actor + Character Assist!
-            const [roleHits, peopleHits] = await Promise.all([
-              provider.searchRolesInMedia(activeTip, trimmed),
-              provider.searchPeople(trimmed),
-            ]);
-            const byId = new Map<string, PersonItem>();
-            for (const r of roleHits) byId.set(r.id, r);
-            for (const p of peopleHits) {
-              if (!byId.has(p.id)) byId.set(p.id, p);
-            }
-            list = Array.from(byId.values()).slice(0, 8);
+          const [roleHits, peopleHits] = await Promise.all([
+            provider.searchRolesInMedia(activeTip, trimmed),
+            provider.searchPeople(trimmed),
+          ]);
+          const byId = new Map<string, PersonItem>();
+          for (const r of roleHits) byId.set(r.id, r);
+          for (const p of peopleHits) {
+            if (!byId.has(p.id)) byId.set(p.id, p);
           }
+          list = Array.from(byId.values()).slice(0, 8);
         } else {
           list = await provider.searchMedia(trimmed);
         }
@@ -248,7 +241,7 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query, activeTip, provider, wonChain, snappingWin, playMode]);
+  }, [query, activeTip, provider, wonChain, snappingWin]);
 
   function handleFlip() {
     if (wonChain || snappingWin) return;
@@ -278,7 +271,7 @@ export default function App() {
     if (!activeTip || wonChain || snappingWin) return;
     const usedIds = new Set([...startChain, ...endChain].map((e) => e.node.id));
     try {
-      const list = await provider.getHints(activeTip, usedIds, playMode);
+      const list = await provider.getHints(activeTip, usedIds);
       setHints(list);
       setHintsUsed((n) => n + 1);
     } catch {
@@ -416,9 +409,7 @@ export default function App() {
 
   const placeholderText = activeTip
     ? activeTip.kind === 'media'
-      ? playMode === 'roles'
-        ? `Search a character in ${activeTip.title}...`
-        : `Search an actor or character in ${activeTip.title}...`
+      ? `Search an actor or character in ${activeTip.title}...`
       : `Search a movie or TV show with ${activeTip.name}...`
     : 'Loading...';
 
@@ -512,29 +503,6 @@ export default function App() {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <div className="filter-group" role="group" aria-label="Play mode">
-              {(['standard', 'roles'] as PlayMode[]).map((m) => (
-                <button
-                  key={m}
-                  className={`filter-btn ${playMode === m ? 'active' : ''}`}
-                  onClick={() => {
-                    setPlayMode(m);
-                    setQuery('');
-                    setResults([]);
-                    setErrorMsg(null);
-                    setHints(null);
-                  }}
-                  title={
-                    m === 'roles'
-                      ? 'Roles Mode: name characters instead of actors'
-                      : 'Standard Mode: search by actor or character name'
-                  }
-                >
-                  {m === 'standard' ? 'Standard' : 'Roles'}
-                </button>
-              ))}
-            </div>
-
             <div className="filter-group" role="group" aria-label="Media filter">
               {(['all', 'movie', 'tv'] as FilterMode[]).map((mode) => (
                 <button
@@ -746,22 +714,10 @@ export default function App() {
                             } else if (e.key === 'ArrowUp' && results.length > 0) {
                               e.preventDefault();
                               setHighlightIdx((i) => (i - 1 + results.length) % results.length);
-                            } else if (e.key === 'Enter') {
+                            } else if (e.key === 'Enter' && results.length > 0) {
                               e.preventDefault();
-                              if (results.length > 0) {
-                                const chosen = results[highlightIdx] ?? results[0];
-                                if (chosen) void handleSelectCandidate(chosen);
-                              } else if (
-                                playMode === 'roles' &&
-                                activeTip?.kind === 'media' &&
-                                query.trim()
-                              ) {
-                                sound.miss(soundEnabled);
-                                setErrorMsg(
-                                  `No featured character matching "${query.trim()}" in ${activeTip.title}.`,
-                                );
-                                setShakeKey((k) => k + 1);
-                              }
+                              const chosen = results[highlightIdx] ?? results[0];
+                              if (chosen) void handleSelectCandidate(chosen);
                             } else if (e.key === 'Escape') {
                               setQuery('');
                               setResults([]);
@@ -802,11 +758,7 @@ export default function App() {
                               >
                                 <div style={{ flex: 1, minWidth: 0 }}>
                                   <div className="node-title" style={{ fontSize: '0.94rem' }}>
-                                    {item.kind === 'media'
-                                      ? item.title
-                                      : playMode === 'roles' && item.matchedCharacter
-                                        ? item.matchedCharacter
-                                        : item.name}
+                                    {item.kind === 'media' ? item.title : item.name}
                                   </div>
                                   <div className="node-meta">
                                     {item.kind === 'media' ? (
@@ -816,8 +768,6 @@ export default function App() {
                                         </span>
                                         {item.year && <span>{item.year}</span>}
                                       </>
-                                    ) : playMode === 'roles' ? (
-                                      <span className="role-badge">Character</span>
                                     ) : item.matchedCharacter ? (
                                       <span className="role-badge">
                                         Role: {item.matchedCharacter}

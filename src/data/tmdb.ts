@@ -397,21 +397,13 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
       return { connected: false };
     },
 
-    async getHints(
-      node: ChainNode,
-      excludeIds: Set<string>,
-      playMode = 'standard',
-    ): Promise<HintSuggestion[]> {
+    async getHints(node: ChainNode, excludeIds: Set<string>): Promise<HintSuggestion[]> {
       if (node.kind === 'media') {
         const cast = await getMediaCast(node);
         return cast
           .filter((c) => c.featured && !excludeIds.has(`person:${c.personId}`))
           .slice(0, 3)
-          .map((c) =>
-            playMode === 'roles' && c.role
-              ? { label: c.role, sublabel: 'Character' }
-              : { label: c.name, sublabel: c.role || undefined },
-          );
+          .map((c) => ({ label: c.name, sublabel: c.role || undefined }));
       } else {
         const credits = await getPersonCredits(node.tmdbId);
         return credits
