@@ -11,8 +11,11 @@ import {
   Play,
   RefreshCw,
   Search,
+  Sparkles,
   Tv,
   Undo2,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { demoProvider } from './data/demoData';
@@ -25,8 +28,10 @@ import type {
   HintSuggestion,
   MediaItem,
   PersonItem,
+  PlayMode,
 } from './types';
 import { formatTime } from './utils/format';
+import { sound } from './utils/sound';
 import { ChainCard } from './components/ChainCard';
 import { SettingsModal } from './components/SettingsModal';
 import { VictoryOverlay, type WinningEntry } from './components/VictoryOverlay';
@@ -38,6 +43,7 @@ interface ChainEntry {
 
 const STORAGE_KEY_TMDB = 'hopper_tmdb_key';
 const STORAGE_KEY_HISTORY = 'hopper_history_v1';
+const STORAGE_KEY_SOUND = 'hopper_sound_v1';
 
 function loadHistory(): CompletedRun[] {
   try {
@@ -62,6 +68,10 @@ export default function App() {
   }, [tmdbKey]);
 
   const [filter, setFilter] = useState<FilterMode>('all');
+  const [playMode, setPlayMode] = useState<PlayMode>('standard');
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(
+    () => localStorage.getItem(STORAGE_KEY_SOUND) !== 'off',
+  );
   const [loadingPuzzle, setLoadingPuzzle] = useState(true);
   const [puzzleError, setPuzzleError] = useState<string | null>(null);
 
@@ -70,10 +80,11 @@ export default function App() {
   const [activeSide, setActiveSide] = useState<'start' | 'end'>('start');
   const [flipCount, setFlipCount] = useState(0);
 
-  // Timer & Ready gate
+  // Timer, Ready gate & Snap-win animation
   const [hasStarted, setHasStarted] = useState(false);
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [elapsedMs, setElapsedMs] = useState(0);
+  const [snappingWin, setSnappingWin] = useState(false);
   const [wonChain, setWonChain] = useState<WinningEntry[] | null>(null);
 
   // Search & feedback
@@ -108,6 +119,7 @@ export default function App() {
       setLoadingPuzzle(true);
       setPuzzleError(null);
       setWonChain(null);
+      setSnappingWin(false);
       setQuery('');
       setResults([]);
       setErrorMsg(null);
@@ -138,27 +150,37 @@ export default function App() {
 
   function handleStartRun() {
     if (hasStarted || loadingPuzzle) return;
+    sound.start(soundEnabled);
     setHasStarted(true);
     setStartedAt(Date.now());
     setElapsedMs(0);
     setTimeout(() => searchInputRef.current?.focus(), 60);
   }
 
+  function toggleSound() {
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      localStorage.setItem(STORAGE_KEY_SOUND, next ? 'on' : 'off');
+      return next;
+    });
+  }
+
   // Live timer (ticks whole seconds cleanly)
   useEffect(() => {
-    if (!hasStarted || !startedAt || wonChain || loadingPuzzle) return;
+    if (!hasStarted || !startedAt || wonChain || snappingWin || loadingPuzzle) return;
     const id = window.setInterval(() => {
       setElapsedMs(Date.now() - startedAt);
     }, 250);
     return () => window.clearInterval(id);
-  }, [hasStarted, startedAt, wonChain, loadingPuzzle]);
+  }, [hasStarted, startedAt, wonChain, snappingWin, loadingPuzzle]);
 
   // Global Tab shortcut to flip ends immediately during an active run
   useEffect(() => {
-    if (!hasStarted || wonChain || loadingPuzzle || showSettings || showHistory) return;
+    if (!hasStarted || wonChain || snappingWin || loadingPuzzle || showSettings || showHistory) return;
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
+        sound.flip(soundEnabled);
         setActiveSide((prev) => (prev === 'start' ? 'end' : 'start'));
         setFlipCount((c) => c + 1);
         setQuery('');
@@ -170,11 +192,11 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [hasStarted, wonChain, loadingPuzzle, showSettings, showHistory]);
+  }, [hasStarted, wonChain, snappingWin, loadingPuzzle, showSettings, showHistory, soundEnabled]);
 
-  // Debounced search
+  // Debounced search (supports Roles mode and Standard Actor+Character Assist)
   useEffect(() => {
-    if (!activeTip || wonChain) {
+    if (!activeTip || wonChain || snappingWin) {
       setResults([]);
       return;
     }
@@ -187,13 +209,30 @@ export default function App() {
 
     let cancelled = false;
     setSearching(true);
-    const delay = provider.mode === 'demo' ? 40 : 220;
+    const delay = provider.mode === 'demo' ? 40 : playMode === 'roles' ? 80 : 210;
     const timer = window.setTimeout(async () => {
       try {
-        const list =
-          activeTip.kind === 'media'
-            ? await provider.searchPeople(trimmed)
-            : await provider.searchMedia(trimmed);
+        let list: Array<MediaItem | PersonItem> = [];
+        if (activeTip.kind === 'media') {
+          if (playMode === 'roles') {
+            list = await provider.searchRolesInMedia(activeTip, trimmed);
+          } else {
+            // Standard mode: Actor + Character Assist!
+            const [roleHits, peopleHits] = await Promise.all([
+              provider.searchRolesInMedia(activeTip, trimmed),
+              provider.searchPeople(trimmed),
+            ]);
+            const byId = new Map<string, PersonItem>();
+            for (const r of roleHits) byId.set(r.id, r);
+            for (const p of peopleHits) {
+              if (!byId.has(p.id)) byId.set(p.id, p);
+            }
+            list = Array.from(byId.values()).slice(0, 8);
+          }
+        } else {
+          list = await provider.searchMedia(trimmed);
+        }
+
         if (!cancelled) {
           setResults(list);
           setHighlightIdx(0);
@@ -209,10 +248,11 @@ export default function App() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [query, activeTip, provider, wonChain]);
+  }, [query, activeTip, provider, wonChain, snappingWin, playMode]);
 
   function handleFlip() {
-    if (wonChain) return;
+    if (wonChain || snappingWin) return;
+    sound.flip(soundEnabled);
     setActiveSide((prev) => (prev === 'start' ? 'end' : 'start'));
     setFlipCount((c) => c + 1);
     setQuery('');
@@ -223,7 +263,7 @@ export default function App() {
   }
 
   function handleUndo() {
-    if (wonChain) return;
+    if (wonChain || snappingWin) return;
     if (activeSide === 'start' && startChain.length > 1) {
       setStartChain((prev) => prev.slice(0, -1));
     } else if (activeSide === 'end' && endChain.length > 1) {
@@ -235,10 +275,10 @@ export default function App() {
   }
 
   async function handleHint() {
-    if (!activeTip || wonChain) return;
+    if (!activeTip || wonChain || snappingWin) return;
     const usedIds = new Set([...startChain, ...endChain].map((e) => e.node.id));
     try {
-      const list = await provider.getHints(activeTip, usedIds);
+      const list = await provider.getHints(activeTip, usedIds, playMode);
       setHints(list);
       setHintsUsed((n) => n + 1);
     } catch {
@@ -252,11 +292,12 @@ export default function App() {
     }
     const finalMs = startedAt ? Date.now() - startedAt : elapsedMs;
     setElapsedMs(finalMs);
-    setWonChain(fullChain);
     setQuery('');
     setResults([]);
     setErrorMsg(null);
     setHints(null);
+    sound.win(soundEnabled);
+    setSnappingWin(true);
 
     const hops = Math.max(1, fullChain.length - 2);
     const startNode = fullChain[0]?.node;
@@ -276,12 +317,18 @@ export default function App() {
       localStorage.setItem(STORAGE_KEY_HISTORY, JSON.stringify(updated));
       return updated;
     });
+
+    window.setTimeout(() => {
+      setSnappingWin(false);
+      setWonChain(fullChain);
+    }, 560);
   }
 
   async function handleSelectCandidate(candidate: MediaItem | PersonItem) {
     if (!activeTip || !targetTip || validating || wonChain) return;
 
     if (activeChain.some((e) => e.node.id === candidate.id)) {
+      sound.miss(soundEnabled);
       setErrorMsg(
         `${candidate.kind === 'media' ? candidate.title : candidate.name} is already in this chain.`,
       );
@@ -295,6 +342,7 @@ export default function App() {
     try {
       const check = await provider.checkConnection(activeTip, candidate);
       if (!check.connected) {
+        sound.miss(soundEnabled);
         const candLabel = candidate.kind === 'media' ? candidate.title : candidate.name;
         const tipLabel = activeTip.kind === 'media' ? activeTip.title : activeTip.name;
         setErrorMsg(
@@ -340,6 +388,7 @@ export default function App() {
       }
 
       // Not connected yet — append to active chain and keep going
+      sound.link(soundEnabled, currentHops);
       if (activeSide === 'start') {
         setStartChain(updatedActive);
       } else {
@@ -367,9 +416,27 @@ export default function App() {
 
   const placeholderText = activeTip
     ? activeTip.kind === 'media'
-      ? `Search an actor in ${activeTip.title}...`
+      ? playMode === 'roles'
+        ? `Search a character in ${activeTip.title}...`
+        : `Search an actor or character in ${activeTip.title}...`
       : `Search a movie or TV show with ${activeTip.name}...`
     : 'Loading...';
+
+  const topAnchorPoster =
+    hasStarted && !wonChain
+      ? (activeSide === 'start' ? startChain[0]?.node : endChain[0]?.node)?.kind === 'media'
+        ? ((activeSide === 'start' ? startChain[0]?.node : endChain[0]?.node) as MediaItem)
+            .posterUrl
+        : undefined
+      : undefined;
+
+  const bottomAnchorPoster =
+    hasStarted && !wonChain
+      ? (activeSide === 'start' ? endChain[0]?.node : startChain[0]?.node)?.kind === 'media'
+        ? ((activeSide === 'start' ? endChain[0]?.node : startChain[0]?.node) as MediaItem)
+            .posterUrl
+        : undefined
+      : undefined;
 
   const bestRun = useMemo(() => {
     if (history.length === 0) return null;
@@ -380,65 +447,117 @@ export default function App() {
     activeSide === 'start' ? ['start', 'end'] : ['end', 'start'];
 
   return (
-    <div className="app-shell">
-      {/* Header */}
-      <header className="top-bar">
-        <div className="brand">
-          <h1 className="brand-title">Hopper</h1>
-          <span className={`mode-pill ${provider.mode === 'tmdb' ? 'live' : ''}`}>
-            {provider.mode === 'tmdb' ? 'TMDB Live' : 'Demo Mode'}
-          </span>
-        </div>
+    <>
+      {/* Ambient poster lighting that inverts with Flip */}
+      <div className="ambient-layer" aria-hidden="true">
+        {topAnchorPoster && (
+          <div
+            className="ambient-orb top"
+            style={{ backgroundImage: `url(${topAnchorPoster})` }}
+          />
+        )}
+        {bottomAnchorPoster && (
+          <div
+            className="ambient-orb bottom"
+            style={{ backgroundImage: `url(${bottomAnchorPoster})` }}
+          />
+        )}
+      </div>
 
-        <div className="top-actions">
-          <button className="icon-btn" onClick={() => setShowHistory(true)} title="Run History">
-            <History size={15} />
-            <span>Stats</span>
-          </button>
-          <button className="icon-btn" onClick={() => setShowSettings(true)} title="Data Source">
-            <Database size={15} />
-            <span>{provider.mode === 'tmdb' ? 'TMDB' : 'Connect TMDB'}</span>
-          </button>
-        </div>
-      </header>
-
-      {/* Timer & Controls */}
-      <section className="status-strip">
-        <div className="timer-box">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-            <Clock size={16} color={wonChain ? '#34d399' : '#f59e0b'} />
-            <span className={`timer-value ${wonChain ? 'won' : ''}`}>{formatTime(elapsedMs)}</span>
-          </div>
-          <span className="hop-counter">
-            {wonChain ? Math.max(1, wonChain.length - 2) : currentHops}{' '}
-            {(wonChain ? Math.max(1, wonChain.length - 2) : currentHops) === 1 ? 'hop' : 'hops'}
-          </span>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <div className="filter-group" role="group" aria-label="Media filter">
-            {(['all', 'movie', 'tv'] as FilterMode[]).map((mode) => (
-              <button
-                key={mode}
-                className={`filter-btn ${filter === mode ? 'active' : ''}`}
-                onClick={() => setFilter(mode)}
-              >
-                {mode === 'all' ? 'All' : mode === 'movie' ? 'Movies' : 'TV'}
-              </button>
-            ))}
+      <div className="app-shell">
+        {/* Header */}
+        <header className="top-bar">
+          <div className="brand">
+            <h1 className="brand-title">Hopper</h1>
+            <span className={`mode-pill ${provider.mode === 'tmdb' ? 'live' : ''}`}>
+              {provider.mode === 'tmdb' ? 'TMDB Live' : 'Demo Mode'}
+            </span>
           </div>
 
-          <button
-            className="icon-btn"
-            onClick={() => void startNewPuzzle()}
-            disabled={loadingPuzzle}
-            title="New Random Pair"
-          >
-            <RefreshCw size={14} className={loadingPuzzle ? 'spin' : ''} />
-            <span>New</span>
-          </button>
-        </div>
-      </section>
+          <div className="top-actions">
+            <button
+              className="icon-btn"
+              onClick={toggleSound}
+              title={soundEnabled ? 'Mute sound effects' : 'Enable sound effects'}
+              aria-label={soundEnabled ? 'Mute sound' : 'Enable sound'}
+            >
+              {soundEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            </button>
+            <button className="icon-btn" onClick={() => setShowHistory(true)} title="Run History">
+              <History size={15} />
+              <span className="btn-label-desktop">Stats</span>
+            </button>
+            <button className="icon-btn" onClick={() => setShowSettings(true)} title="Data Source">
+              <Database size={15} />
+              <span className="btn-label-desktop">
+                {provider.mode === 'tmdb' ? 'TMDB' : 'Connect TMDB'}
+              </span>
+            </button>
+          </div>
+        </header>
+
+        {/* Timer & Controls */}
+        <section className="status-strip">
+          <div className="timer-box">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
+              <Clock size={16} color={wonChain || snappingWin ? '#34d399' : '#f59e0b'} />
+              <span className={`timer-value ${wonChain || snappingWin ? 'won' : ''}`}>
+                {formatTime(elapsedMs)}
+              </span>
+            </div>
+            <span className="hop-counter">
+              {wonChain ? Math.max(1, wonChain.length - 2) : currentHops}{' '}
+              {(wonChain ? Math.max(1, wonChain.length - 2) : currentHops) === 1 ? 'hop' : 'hops'}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <div className="filter-group" role="group" aria-label="Play mode">
+              {(['standard', 'roles'] as PlayMode[]).map((m) => (
+                <button
+                  key={m}
+                  className={`filter-btn ${playMode === m ? 'active' : ''}`}
+                  onClick={() => {
+                    setPlayMode(m);
+                    setQuery('');
+                    setResults([]);
+                    setErrorMsg(null);
+                    setHints(null);
+                  }}
+                  title={
+                    m === 'roles'
+                      ? 'Roles Mode: name characters instead of actors'
+                      : 'Standard Mode: search by actor or character name'
+                  }
+                >
+                  {m === 'standard' ? 'Standard' : 'Roles'}
+                </button>
+              ))}
+            </div>
+
+            <div className="filter-group" role="group" aria-label="Media filter">
+              {(['all', 'movie', 'tv'] as FilterMode[]).map((mode) => (
+                <button
+                  key={mode}
+                  className={`filter-btn ${filter === mode ? 'active' : ''}`}
+                  onClick={() => setFilter(mode)}
+                >
+                  {mode === 'all' ? 'All' : mode === 'movie' ? 'Movies' : 'TV'}
+                </button>
+              ))}
+            </div>
+
+            <button
+              className="icon-btn"
+              onClick={() => void startNewPuzzle()}
+              disabled={loadingPuzzle}
+              title="New Random Pair"
+            >
+              <RefreshCw size={14} className={loadingPuzzle ? 'spin' : ''} />
+              <span>New</span>
+            </button>
+          </div>
+        </section>
 
       {/* Main Board */}
       {loadingPuzzle ? (
@@ -509,7 +628,7 @@ export default function App() {
           onNewPuzzle={() => void startNewPuzzle()}
         />
       ) : (
-        <main className="board">
+        <main className={`board ${snappingWin ? 'snapping' : ''}`}>
           {sidesOrder.map((side, slotIdx) => {
             const isTop = slotIdx === 0;
             const chain = side === 'start' ? startChain : endChain;
@@ -627,10 +746,22 @@ export default function App() {
                             } else if (e.key === 'ArrowUp' && results.length > 0) {
                               e.preventDefault();
                               setHighlightIdx((i) => (i - 1 + results.length) % results.length);
-                            } else if (e.key === 'Enter' && results.length > 0) {
+                            } else if (e.key === 'Enter') {
                               e.preventDefault();
-                              const chosen = results[highlightIdx] ?? results[0];
-                              if (chosen) void handleSelectCandidate(chosen);
+                              if (results.length > 0) {
+                                const chosen = results[highlightIdx] ?? results[0];
+                                if (chosen) void handleSelectCandidate(chosen);
+                              } else if (
+                                playMode === 'roles' &&
+                                activeTip?.kind === 'media' &&
+                                query.trim()
+                              ) {
+                                sound.miss(soundEnabled);
+                                setErrorMsg(
+                                  `No featured character matching "${query.trim()}" in ${activeTip.title}.`,
+                                );
+                                setShakeKey((k) => k + 1);
+                              }
                             } else if (e.key === 'Escape') {
                               setQuery('');
                               setResults([]);
@@ -670,8 +801,12 @@ export default function App() {
                                 onClick={() => void handleSelectCandidate(item)}
                               >
                                 <div style={{ flex: 1, minWidth: 0 }}>
-                                  <div className="node-title" style={{ fontSize: '0.9rem' }}>
-                                    {item.kind === 'media' ? item.title : item.name}
+                                  <div className="node-title" style={{ fontSize: '0.94rem' }}>
+                                    {item.kind === 'media'
+                                      ? item.title
+                                      : playMode === 'roles' && item.matchedCharacter
+                                        ? item.matchedCharacter
+                                        : item.name}
                                   </div>
                                   <div className="node-meta">
                                     {item.kind === 'media' ? (
@@ -681,6 +816,12 @@ export default function App() {
                                         </span>
                                         {item.year && <span>{item.year}</span>}
                                       </>
+                                    ) : playMode === 'roles' ? (
+                                      <span className="role-badge">Character</span>
+                                    ) : item.matchedCharacter ? (
+                                      <span className="role-badge">
+                                        Role: {item.matchedCharacter}
+                                      </span>
                                     ) : (
                                       item.knownFor && <span>{item.knownFor}</span>
                                     )}
@@ -728,22 +869,34 @@ export default function App() {
                 {isTop && (
                   <div className="flip-divider">
                     <div className="divider-line" />
-                    <motion.button
-                      className="flip-btn"
-                      onClick={handleFlip}
-                      whileHover={{ scale: 1.04 }}
-                      whileTap={{ scale: 0.94 }}
-                    >
-                      <motion.span
-                        animate={{ rotate: flipCount * 180 }}
-                        transition={{ type: 'spring', stiffness: 320, damping: 20 }}
-                        style={{ display: 'inline-flex' }}
+                    {snappingWin ? (
+                      <motion.div
+                        className="snap-pill"
+                        initial={{ scale: 0.7, opacity: 0 }}
+                        animate={{ scale: 1, opacity: 1 }}
+                        transition={{ type: 'spring', stiffness: 420, damping: 20 }}
                       >
-                        <ArrowUpDown size={15} color="#f59e0b" />
-                      </motion.span>
-                      <span>Flip Ends</span>
-                      <span className="kbd-hint">Tab</span>
-                    </motion.button>
+                        <Sparkles size={16} />
+                        <span>Connected!</span>
+                      </motion.div>
+                    ) : (
+                      <motion.button
+                        className="flip-btn"
+                        onClick={handleFlip}
+                        whileHover={{ scale: 1.04 }}
+                        whileTap={{ scale: 0.94 }}
+                      >
+                        <motion.span
+                          animate={{ rotate: flipCount * 180 }}
+                          transition={{ type: 'spring', stiffness: 320, damping: 20 }}
+                          style={{ display: 'inline-flex' }}
+                        >
+                          <ArrowUpDown size={15} color="#f59e0b" />
+                        </motion.span>
+                        <span>Flip Ends</span>
+                        <span className="kbd-hint">Tab</span>
+                      </motion.button>
+                    )}
                     <div className="divider-line" />
                   </div>
                 )}
@@ -825,6 +978,7 @@ export default function App() {
           </div>
         </div>
       )}
-    </div>
+      </div>
+    </>
   );
 }

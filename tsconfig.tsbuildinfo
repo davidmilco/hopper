@@ -1,1 +1,1 @@
-{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/components/chaincard.tsx","./src/components/settingsmodal.tsx","./src/components/victoryoverlay.tsx","./src/data/demodata.ts","./src/data/tmdb.ts","./src/utils/format.ts"],"version":"5.7.3"}
+{"root":["./src/app.tsx","./src/main.tsx","./src/types.ts","./src/vite-env.d.ts","./src/components/chaincard.tsx","./src/components/settingsmodal.tsx","./src/components/victoryoverlay.tsx","./src/data/demodata.ts","./src/data/tmdb.ts","./src/utils/format.ts","./src/utils/sound.ts"],"version":"5.7.3"}

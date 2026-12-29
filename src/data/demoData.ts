@@ -404,6 +404,24 @@ export const demoProvider: DataProvider = {
     return DEMO_PEOPLE.filter((p) => p.name.toLowerCase().includes(q)).slice(0, 8);
   },
 
+  async searchRolesInMedia(media: MediaItem, query: string): Promise<PersonItem[]> {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const ids = mediaToPeople.get(media.id) ?? [];
+    const matches: PersonItem[] = [];
+    for (const pid of ids) {
+      const role = creditMap.get(`${media.id}|${pid}`) ?? '';
+      if (role && role.toLowerCase().includes(q)) {
+        const person = personById.get(pid);
+        if (person) {
+          matches.push({ ...person, matchedCharacter: role });
+        }
+      }
+      if (matches.length >= 8) break;
+    }
+    return matches;
+  },
+
   async searchMedia(query: string): Promise<MediaItem[]> {
     const q = query.trim().toLowerCase();
     if (!q) return [];
@@ -421,14 +439,19 @@ export const demoProvider: DataProvider = {
     return { connected: false };
   },
 
-  async getHints(node: ChainNode, excludeIds: Set<string>): Promise<HintSuggestion[]> {
+  async getHints(node: ChainNode, excludeIds: Set<string>, playMode = 'standard'): Promise<HintSuggestion[]> {
     if (node.kind === 'media') {
       const ids = (mediaToPeople.get(node.id) ?? []).filter((id) => !excludeIds.has(id));
       return ids
         .slice(0, 3)
         .map((id) => personById.get(id)!)
         .filter(Boolean)
-        .map((p) => ({ label: p.name, sublabel: creditMap.get(`${node.id}|${p.id}`) }));
+        .map((p) => {
+          const role = creditMap.get(`${node.id}|${p.id}`);
+          return playMode === 'roles' && role
+            ? { label: role, sublabel: 'Character' }
+            : { label: p.name, sublabel: role };
+        });
     } else {
       const ids = (personToMedia.get(node.id) ?? []).filter((id) => !excludeIds.has(id));
       return ids

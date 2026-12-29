@@ -53,6 +53,7 @@ interface CastMemberEntry {
   personId: number;
   name: string;
   role: string;
+  profilePath?: string;
   episodeCount?: number;
   featured: boolean;
 }
@@ -190,6 +191,7 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
           personId: Number(c.id),
           name: String(c.name ?? ''),
           role: String(c.character ?? ''),
+          profilePath: typeof c.profile_path === 'string' ? c.profile_path : undefined,
           featured: true,
         }));
     } else {
@@ -197,6 +199,7 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
         cast: Array<{
           id: number;
           name: string;
+          profile_path?: string | null;
           order?: number;
           total_episode_count?: number;
           roles?: Array<{ character?: string; episode_count?: number }>;
@@ -223,6 +226,7 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
           personId: Number(c.id),
           name: String(c.name ?? ''),
           role: c.roles?.[0]?.character ?? '',
+          profilePath: typeof c.profile_path === 'string' ? c.profile_path : undefined,
           episodeCount: eps,
           featured,
         };
@@ -312,6 +316,28 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
       });
     },
 
+    async searchRolesInMedia(media: MediaItem, query: string): Promise<PersonItem[]> {
+      const q = query.trim().toLowerCase();
+      if (!q) return [];
+      const cast = await getMediaCast(media);
+      const matches: PersonItem[] = [];
+      for (const c of cast) {
+        if (!c.featured || !c.role) continue;
+        if (c.role.toLowerCase().includes(q)) {
+          matches.push({
+            kind: 'person',
+            id: `person:${c.personId}`,
+            tmdbId: c.personId,
+            name: c.name,
+            profileUrl: c.profilePath ? `${IMG_BASE}${c.profilePath}` : undefined,
+            matchedCharacter: c.role,
+          });
+        }
+        if (matches.length >= 8) break;
+      }
+      return matches;
+    },
+
     async searchMedia(query: string): Promise<MediaItem[]> {
       if (!query.trim()) return [];
       const data = await tmdbFetch<{ results: Array<Record<string, unknown>> }>('/search/multi', {
@@ -371,13 +397,21 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
       return { connected: false };
     },
 
-    async getHints(node: ChainNode, excludeIds: Set<string>): Promise<HintSuggestion[]> {
+    async getHints(
+      node: ChainNode,
+      excludeIds: Set<string>,
+      playMode = 'standard',
+    ): Promise<HintSuggestion[]> {
       if (node.kind === 'media') {
         const cast = await getMediaCast(node);
         return cast
           .filter((c) => c.featured && !excludeIds.has(`person:${c.personId}`))
           .slice(0, 3)
-          .map((c) => ({ label: c.name, sublabel: c.role || undefined }));
+          .map((c) =>
+            playMode === 'roles' && c.role
+              ? { label: c.role, sublabel: 'Character' }
+              : { label: c.name, sublabel: c.role || undefined },
+          );
       } else {
         const credits = await getPersonCredits(node.tmdbId);
         return credits
