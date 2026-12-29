@@ -26,6 +26,7 @@ export type ChainNode = MediaItem | PersonItem;
 export interface ConnectionCheckResult {
   connected: boolean;
   role?: string; // Character name or credit detail
+  reason?: string; // Optional explanation (e.g. guest-star-only rejection)
 }
 
 export interface HintSuggestion {

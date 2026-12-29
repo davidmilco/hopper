@@ -53,6 +53,8 @@ interface CastMemberEntry {
   personId: number;
   name: string;
   role: string;
+  episodeCount?: number;
+  featured: boolean;
 }
 
 interface PersonCreditEntry {
@@ -188,17 +190,43 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
           personId: Number(c.id),
           name: String(c.name ?? ''),
           role: String(c.character ?? ''),
+          featured: true,
         }));
     } else {
       const data = await tmdbFetch<{
-        cast: Array<{ id: number; name: string; roles?: Array<{ character?: string }> }>;
+        cast: Array<{
+          id: number;
+          name: string;
+          order?: number;
+          total_episode_count?: number;
+          roles?: Array<{ character?: string; episode_count?: number }>;
+        }>;
       }>(`/tv/${media.tmdbId}/aggregate_credits`);
-      entries = (data.cast ?? [])
-        .map((c) => {
-          const role = c.roles?.[0]?.character ?? '';
-          return { personId: Number(c.id), name: String(c.name ?? ''), role };
-        })
-        .filter((c) => !isSelfCredit(c.role));
+
+      const rawCast = (data.cast ?? []).filter(
+        (c) => !isSelfCredit(c.roles?.[0]?.character ?? ''),
+      );
+      const maxEps = rawCast.reduce(
+        (max, c) => Math.max(max, c.total_episode_count ?? 1),
+        1,
+      );
+      // Featured cast threshold scales with series length to block 1-off guest cameos
+      // (e.g. Simpsons/South Park require >=10 eps; regular series >=4 eps; miniseries >=2 eps)
+      const minEpisodes = maxEps >= 100 ? 10 : maxEps > 12 ? 4 : 2;
+
+      entries = rawCast.map((c, idx) => {
+        const eps = c.total_episode_count ?? c.roles?.[0]?.episode_count ?? 1;
+        const order = c.order ?? idx;
+        const featured =
+          maxEps <= 12 ? eps >= minEpisodes || order < 10 : eps >= minEpisodes;
+        return {
+          personId: Number(c.id),
+          name: String(c.name ?? ''),
+          role: c.roles?.[0]?.character ?? '',
+          episodeCount: eps,
+          featured,
+        };
+      });
     }
 
     mediaCastCache.set(media.id, entries);
@@ -220,6 +248,10 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
       if (hasBannedGenre(c.genre_ids as number[] | undefined)) continue;
       const role = String(c.character ?? '');
       if (isSelfCredit(role)) continue;
+      // Skip 1-episode TV guest spots in person credits / hints
+      if (mt === 'tv' && Number(c.episode_count ?? 0) > 0 && Number(c.episode_count) < 4) {
+        continue;
+      }
 
       const id = Number(c.id);
       const date = String((mt === 'movie' ? c.release_date : c.first_air_date) ?? '');
@@ -315,14 +347,25 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
       const cast = await getMediaCast(media);
       const match = cast.find((c) => c.personId === person.tmdbId);
       if (match) {
+        if (!match.featured) {
+          const epText = match.episodeCount
+            ? ` (${match.episodeCount} ${match.episodeCount === 1 ? 'ep' : 'eps'})`
+            : '';
+          return {
+            connected: false,
+            reason: `${person.name} was only a guest spot on ${media.title}${epText} — featured cast only!`,
+          };
+        }
         return { connected: true, role: match.role || undefined };
       }
 
-      // Fallback check via person's combined credits (catches occasional aggregate discrepancies)
-      const credits = await getPersonCredits(person.tmdbId);
-      const creditMatch = credits.find((c) => c.mediaId === media.id);
-      if (creditMatch) {
-        return { connected: true, role: creditMatch.role || undefined };
+      // Only use combined_credits fallback for movies; TV enforces featured-cast check above
+      if (media.mediaType === 'movie') {
+        const credits = await getPersonCredits(person.tmdbId);
+        const creditMatch = credits.find((c) => c.mediaId === media.id);
+        if (creditMatch) {
+          return { connected: true, role: creditMatch.role || undefined };
+        }
       }
 
       return { connected: false };
@@ -332,7 +375,7 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
       if (node.kind === 'media') {
         const cast = await getMediaCast(node);
         return cast
-          .filter((c) => !excludeIds.has(`person:${c.personId}`))
+          .filter((c) => c.featured && !excludeIds.has(`person:${c.personId}`))
           .slice(0, 3)
           .map((c) => ({ label: c.name, sublabel: c.role || undefined }));
       } else {

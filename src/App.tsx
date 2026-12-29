@@ -265,9 +265,10 @@ export default function App() {
         const candLabel = candidate.kind === 'media' ? candidate.title : candidate.name;
         const tipLabel = activeTip.kind === 'media' ? activeTip.title : activeTip.name;
         setErrorMsg(
-          activeTip.kind === 'media'
-            ? `${candLabel} isn't credited in ${tipLabel}.`
-            : `${tipLabel} isn't credited in ${candLabel}.`,
+          check.reason ??
+            (activeTip.kind === 'media'
+              ? `${candLabel} isn't credited in ${tipLabel}.`
+              : `${tipLabel} isn't credited in ${candLabel}.`),
         );
         setShakeKey((k) => k + 1);
         return;
@@ -438,23 +439,29 @@ export default function App() {
             const isTop = slotIdx === 0;
             const chain = side === 'start' ? startChain : endChain;
             const label = side === 'start' ? 'Start' : 'Finish';
+            // Top panel grows top-to-bottom toward center; bottom panel mirrors bottom-to-top toward center
+            const displayChain = isTop
+              ? chain.map((entry, origIdx) => ({ entry, origIdx }))
+              : [...chain]
+                  .map((entry, origIdx) => ({ entry, origIdx }))
+                  .reverse();
 
             return (
               <div key={side} style={{ display: 'contents' }}>
                 <motion.section
                   layout
                   layoutId={`chain-panel-${side}`}
-                  transition={{ type: 'spring', stiffness: 360, damping: 30 }}
+                  transition={{ type: 'spring', stiffness: 340, damping: 28 }}
                   className={`chain-panel ${isTop ? 'active-side' : 'target-side'}`}
                   onClick={!isTop ? handleFlip : undefined}
                 >
-                  <div className="panel-header">
-                    <span className={`side-badge ${isTop ? 'active' : 'target'}`}>
-                      <span className="side-dot" />
-                      {isTop ? `Building from ${label}` : `Target · ${label}`}
-                    </span>
+                  {isTop && (
+                    <div className="panel-header">
+                      <span className="side-badge active">
+                        <span className="side-dot" />
+                        Building from {label}
+                      </span>
 
-                    {isTop ? (
                       <div className="panel-actions">
                         <button
                           className="mini-btn"
@@ -480,34 +487,39 @@ export default function App() {
                           <span>Undo</span>
                         </button>
                       </div>
-                    ) : (
-                      <span style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>
-                        Click to flip here
-                      </span>
-                    )}
-                  </div>
+                    </div>
+                  )}
 
-                  {/* Nodes in this chain */}
+                  {/* Nodes in this chain (inverted on bottom so both tips meet in the middle!) */}
                   <div className="chain-track">
-                    {chain.map((entry, idx) => (
-                      <div key={`${entry.node.id}-${idx}`}>
-                        {idx > 0 && (
-                          <div className="chain-connector" style={{ marginBottom: 6 }}>
-                            <div className="connector-line" />
-                          </div>
-                        )}
-                        <ChainCard
-                          node={entry.node}
-                          role={entry.role}
-                          isAnchor={idx === 0}
-                          isTip={isTop && idx === chain.length - 1}
-                          compact={!isTop && chain.length > 1}
-                        />
-                      </div>
-                    ))}
+                    {displayChain.map(({ entry, origIdx }, renderIdx) => {
+                      const isAnchorNode = origIdx === 0;
+                      const isTipNode = origIdx === chain.length - 1;
+                      return (
+                        <motion.div
+                          key={`${side}-${entry.node.id}-${origIdx}`}
+                          layout
+                          transition={{ type: 'spring', stiffness: 360, damping: 30 }}
+                        >
+                          {renderIdx > 0 && (
+                            <div className="chain-connector" style={{ marginBottom: 4 }}>
+                              <div className={`connector-line ${!isTop ? 'up' : ''}`} />
+                            </div>
+                          )}
+                          <ChainCard
+                            node={entry.node}
+                            role={entry.role}
+                            isAnchor={isAnchorNode}
+                            anchorLabel={isAnchorNode ? label : undefined}
+                            tipSide={isTipNode ? (isTop ? 'active' : 'target') : undefined}
+                            compact={!isAnchorNode && !isTipNode}
+                          />
+                        </motion.div>
+                      );
+                    })}
                   </div>
 
-                  {/* Active Search Input */}
+                  {/* Active Search Input (always facing center at bottom of top panel) */}
                   {isTop && (
                     <div className="search-wrap" onClick={(e) => e.stopPropagation()}>
                       <motion.div
@@ -625,6 +637,19 @@ export default function App() {
                           ))}
                         </div>
                       )}
+                    </div>
+                  )}
+
+                  {/* Mirrored Target Footer at bottom of bottom panel */}
+                  {!isTop && (
+                    <div className="panel-header" style={{ marginTop: 2 }}>
+                      <span className="side-badge target">
+                        <span className="side-dot" />
+                        Target · {label}
+                      </span>
+                      <span style={{ fontSize: '0.74rem', color: 'var(--text-dim)' }}>
+                        Click anywhere here to flip
+                      </span>
                     </div>
                   )}
                 </motion.section>
