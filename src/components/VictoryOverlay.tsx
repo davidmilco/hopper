@@ -83,7 +83,7 @@ export function VictoryOverlay({
   let botVerdict: { text: string; tone: 'win' | 'tie' | 'loss' } | null = null;
   if (botChecked) {
     if (botHops === null) {
-      botVerdict = { text: 'You stumped Hopper Bot!', tone: 'win' };
+      botVerdict = { text: 'You stumped Hopper Bot! (No ≤5-hop path found)', tone: 'win' };
     } else if (hops < botHops) {
       botVerdict = {
         text: `You beat Hopper Bot! (${hops} vs ${botHops} hops)`,

@@ -490,21 +490,25 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
         ];
       }
 
-      // Wave 2: 3-hop meet-in-the-middle across top 10 most recognizable leads from each side
+      // Wave 2: 3-hop meet-in-the-middle across top 18 most recognizable leads from each side
       const topStart = [...startFeatured]
         .sort((a, b) => actorRecognizability(b) - actorRecognizability(a))
-        .slice(0, 10);
+        .slice(0, 18);
       const topEnd = [...endFeatured]
         .sort((a, b) => actorRecognizability(b) - actorRecognizability(a))
-        .slice(0, 10);
+        .slice(0, 18);
 
       const [startCreditResults, endCreditResults] = await Promise.all([
         Promise.allSettled(topStart.map((a) => getPersonCredits(a.personId))),
         Promise.allSettled(topEnd.map((a) => getPersonCredits(a.personId))),
       ]);
 
-      // Map bridge mediaId -> best { actor, credit } from start side
+      // Map bridge mediaId -> best { actor, credit, actorScore } from each side
       const startBridgeMap = new Map<
+        string,
+        { actor: CastMemberEntry; credit: PersonCreditEntry; actorScore: number }
+      >();
+      const endBridgeMap = new Map<
         string,
         { actor: CastMemberEntry; credit: PersonCreditEntry; actorScore: number }
       >();
@@ -537,6 +541,17 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
         const endActorScore = actorRecognizability(endActor);
         for (const endCredit of res.value) {
           if (endCredit.mediaId === start.id || endCredit.mediaId === end.id) continue;
+
+          const endCreditScore = endActorScore * (endCredit.isVoice ? 0.25 : 1);
+          const existingEnd = endBridgeMap.get(endCredit.mediaId);
+          if (!existingEnd || endCreditScore > existingEnd.actorScore) {
+            endBridgeMap.set(endCredit.mediaId, {
+              actor: endActor,
+              credit: endCredit,
+              actorScore: endCreditScore,
+            });
+          }
+
           const hit = startBridgeMap.get(endCredit.mediaId);
           if (!hit) continue;
           if (hit.actor.personId === endActor.personId) continue;
@@ -564,45 +579,137 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
         }
       });
 
-      if (!bestBridge) return null;
-
-      const b: {
-        startActor: CastMemberEntry;
-        startCredit: PersonCreditEntry;
-        endActor: CastMemberEntry;
-        endCredit: PersonCreditEntry;
-      } = bestBridge;
-
-      const bridgeIdNum = Number(b.startCredit.mediaId.split(':')[1] ?? 0);
-      const bridgeMedia: MediaItem = {
+      const makeMediaNode = (c: PersonCreditEntry): MediaItem => ({
         kind: 'media',
-        id: b.startCredit.mediaId,
-        tmdbId: bridgeIdNum,
-        mediaType: b.startCredit.mediaType,
-        title: b.startCredit.title,
-        year: b.startCredit.year,
-      };
-      const startActorNode: PersonItem = {
+        id: c.mediaId,
+        tmdbId: Number(c.mediaId.split(':')[1] ?? 0),
+        mediaType: c.mediaType,
+        title: c.title,
+        year: c.year,
+      });
+
+      const makePersonNode = (a: CastMemberEntry): PersonItem => ({
         kind: 'person',
-        id: `person:${b.startActor.personId}`,
-        tmdbId: b.startActor.personId,
-        name: b.startActor.name,
-        profileUrl: b.startActor.profilePath ? `${IMG_BASE}${b.startActor.profilePath}` : undefined,
-      };
-      const endActorNode: PersonItem = {
-        kind: 'person',
-        id: `person:${b.endActor.personId}`,
-        tmdbId: b.endActor.personId,
-        name: b.endActor.name,
-        profileUrl: b.endActor.profilePath ? `${IMG_BASE}${b.endActor.profilePath}` : undefined,
-      };
+        id: `person:${a.personId}`,
+        tmdbId: a.personId,
+        name: a.name,
+        profileUrl: a.profilePath ? `${IMG_BASE}${a.profilePath}` : undefined,
+      });
+
+      if (bestBridge) {
+        const b: {
+          startActor: CastMemberEntry;
+          startCredit: PersonCreditEntry;
+          endActor: CastMemberEntry;
+          endCredit: PersonCreditEntry;
+        } = bestBridge;
+
+        return [
+          { node: start },
+          { node: makePersonNode(b.startActor), role: b.startActor.role || undefined },
+          { node: makeMediaNode(b.startCredit), role: b.startCredit.role || undefined },
+          { node: makePersonNode(b.endActor), role: b.endCredit.role || undefined },
+          { node: end, role: b.endActor.role || undefined },
+        ];
+      }
+
+      // Wave 3: 5-hop fallback — expand top 8 mainstream bridge titles from each side and find a shared actor
+      const rankBridge = (entry: { credit: PersonCreditEntry; actorScore: number }) =>
+        (Math.min(entry.credit.popularity, 120) + entry.actorScore * 0.5) *
+        (entry.credit.isAnimation ? 0.35 : 1) *
+        (entry.credit.isVoice ? 0.3 : 1);
+
+      const topStartBridges = Array.from(startBridgeMap.values())
+        .sort((a, b) => rankBridge(b) - rankBridge(a))
+        .slice(0, 8);
+      const topEndBridges = Array.from(endBridgeMap.values())
+        .sort((a, b) => rankBridge(b) - rankBridge(a))
+        .slice(0, 8);
+
+      const [startBridgeCasts, endBridgeCasts] = await Promise.all([
+        Promise.allSettled(topStartBridges.map((b) => getMediaCast(makeMediaNode(b.credit)))),
+        Promise.allSettled(topEndBridges.map((b) => getMediaCast(makeMediaNode(b.credit)))),
+      ]);
+
+      // Map middle personId -> best start-side 2-step chain
+      const midPersonMap = new Map<
+        number,
+        {
+          startBridge: (typeof topStartBridges)[number];
+          midCast: CastMemberEntry;
+          score: number;
+        }
+      >();
+
+      topStartBridges.forEach((sb, idx) => {
+        const res = startBridgeCasts[idx];
+        if (res.status !== 'fulfilled') return;
+        for (const c of res.value) {
+          if (!c.featured || c.personId === sb.actor.personId) continue;
+          const s = actorRecognizability(c) + sb.actorScore * 0.4;
+          const existing = midPersonMap.get(c.personId);
+          if (!existing || s > existing.score) {
+            midPersonMap.set(c.personId, { startBridge: sb, midCast: c, score: s });
+          }
+        }
+      });
+
+      let bestFiveHop: {
+        sb: (typeof topStartBridges)[number];
+        midStartCast: CastMemberEntry;
+        midEndCast: CastMemberEntry;
+        eb: (typeof topEndBridges)[number];
+        score: number;
+      } | null = null;
+
+      topEndBridges.forEach((eb, idx) => {
+        const res = endBridgeCasts[idx];
+        if (res.status !== 'fulfilled') return;
+        for (const c of res.value) {
+          if (!c.featured || c.personId === eb.actor.personId) continue;
+          const hit = midPersonMap.get(c.personId);
+          if (!hit) continue;
+          if (hit.startBridge.credit.mediaId === eb.credit.mediaId) continue;
+          if (hit.startBridge.actor.personId === eb.actor.personId) continue;
+
+          const anyVoice =
+            hit.midCast.isVoice ||
+            c.isVoice ||
+            hit.startBridge.actor.isVoice ||
+            eb.actor.isVoice;
+          const score =
+            (hit.score + actorRecognizability(c) + eb.actorScore * 0.4) *
+            (anyVoice ? 0.25 : 1);
+
+          if (!bestFiveHop || score > bestFiveHop.score) {
+            bestFiveHop = {
+              sb: hit.startBridge,
+              midStartCast: hit.midCast,
+              midEndCast: c,
+              eb,
+              score,
+            };
+          }
+        }
+      });
+
+      if (!bestFiveHop) return null;
+
+      const f: {
+        sb: (typeof topStartBridges)[number];
+        midStartCast: CastMemberEntry;
+        midEndCast: CastMemberEntry;
+        eb: (typeof topEndBridges)[number];
+      } = bestFiveHop;
 
       return [
         { node: start },
-        { node: startActorNode, role: b.startActor.role || undefined },
-        { node: bridgeMedia, role: b.startCredit.role || undefined },
-        { node: endActorNode, role: b.endCredit.role || undefined },
-        { node: end, role: b.endActor.role || undefined },
+        { node: makePersonNode(f.sb.actor), role: f.sb.actor.role || undefined },
+        { node: makeMediaNode(f.sb.credit), role: f.sb.credit.role || undefined },
+        { node: makePersonNode(f.midStartCast), role: f.midStartCast.role || undefined },
+        { node: makeMediaNode(f.eb.credit), role: f.midEndCast.role || undefined },
+        { node: makePersonNode(f.eb.actor), role: f.eb.credit.role || undefined },
+        { node: end, role: f.eb.actor.role || undefined },
       ];
     },
   };
