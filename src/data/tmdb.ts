@@ -76,7 +76,13 @@ interface PersonCreditEntry {
 export function createTmdbProvider(apiKey: string, useProxy = false): DataProvider {
   const mediaCastCache = new Map<string, CastMemberEntry[]>();
   const personCreditsCache = new Map<number, PersonCreditEntry[]>();
-  const anchorPoolCache = new Map<FilterMode, MediaItem[]>();
+  const pageCache = new Map<string, MediaItem[]>();
+  const recentIds: string[] = [];
+
+  function rememberUsed(id: string) {
+    recentIds.push(id);
+    if (recentIds.length > 50) recentIds.shift();
+  }
 
   async function tmdbFetch<T>(path: string, params: Record<string, string> = {}): Promise<T> {
     if (useProxy) {
@@ -111,75 +117,79 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
     return res.json() as Promise<T>;
   }
 
-  async function loadAnchorPool(filter: FilterMode): Promise<MediaItem[]> {
-    const cached = anchorPoolCache.get(filter);
-    if (cached && cached.length >= 10) return cached;
+  async function fetchDiscoverPage(
+    mediaType: 'movie' | 'tv',
+    page: number,
+  ): Promise<MediaItem[]> {
+    const cacheKey = `${mediaType}:${page}`;
+    const cached = pageCache.get(cacheKey);
+    if (cached) return cached;
 
-    const items: MediaItem[] = [];
-    const pages = [1, 2, 3];
+    const isMovie = mediaType === 'movie';
+    const data = await tmdbFetch<{ results: Array<Record<string, unknown>> }>(
+      isMovie ? '/discover/movie' : '/discover/tv',
+      {
+        sort_by: 'vote_count.desc',
+        'vote_count.gte': isMovie ? '1500' : '400',
+        without_genres: BANNED_GENRE_PARAM,
+        with_original_language: 'en',
+        page: String(page),
+      },
+    );
 
-    if (filter === 'all' || filter === 'movie') {
-      const results = await Promise.all(
-        pages.map((page) =>
-          tmdbFetch<{ results: Array<Record<string, unknown>> }>('/discover/movie', {
-            sort_by: 'popularity.desc',
-            'vote_count.gte': '2000',
-            without_genres: BANNED_GENRE_PARAM,
-            with_original_language: 'en',
-            page: String(page),
-          }),
-        ),
-      );
-      for (const r of results) {
-        for (const m of r.results ?? []) {
-          const id = Number(m.id);
-          const date = String(m.release_date ?? '');
-          items.push({
-            kind: 'media',
-            id: `movie:${id}`,
-            tmdbId: id,
-            mediaType: 'movie',
-            title: String(m.title ?? ''),
-            year: date ? date.slice(0, 4) : '',
-            posterUrl: m.poster_path ? `${IMG_BASE}${m.poster_path}` : undefined,
-          });
-        }
+    const items: MediaItem[] = (data.results ?? []).map((raw) => {
+      const id = Number(raw.id);
+      const date = String((isMovie ? raw.release_date : raw.first_air_date) ?? '');
+      return {
+        kind: 'media',
+        id: `${mediaType}:${id}`,
+        tmdbId: id,
+        mediaType,
+        title: String((isMovie ? raw.title : raw.name) ?? ''),
+        year: date ? date.slice(0, 4) : '',
+        posterUrl: raw.poster_path ? `${IMG_BASE}${raw.poster_path}` : undefined,
+      };
+    });
+
+    pageCache.set(cacheKey, items);
+    return items;
+  }
+
+  async function pickOneAnchor(
+    filter: FilterMode,
+    rng: () => number,
+    excludeIds: Set<string>,
+  ): Promise<MediaItem> {
+    // Top 35 movie pages (~700 all-time iconic films) & top 18 TV pages (~360 iconic shows)
+    const MAX_MOVIE_PAGE = 35;
+    const MAX_TV_PAGE = 18;
+
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const mediaType: 'movie' | 'tv' =
+        filter === 'movie'
+          ? 'movie'
+          : filter === 'tv'
+            ? 'tv'
+            : rng() < 0.6
+              ? 'movie'
+              : 'tv';
+      const maxPage = mediaType === 'movie' ? MAX_MOVIE_PAGE : MAX_TV_PAGE;
+      const page = 1 + Math.floor(rng() * maxPage);
+      const items = await fetchDiscoverPage(mediaType, page);
+      const fresh = items.filter((i) => !excludeIds.has(i.id));
+      const candidates = fresh.length > 0 ? fresh : items;
+      if (candidates.length > 0) {
+        return candidates[Math.floor(rng() * candidates.length)];
       }
     }
 
-    if (filter === 'all' || filter === 'tv') {
-      const results = await Promise.all(
-        pages.map((page) =>
-          tmdbFetch<{ results: Array<Record<string, unknown>> }>('/discover/tv', {
-            sort_by: 'popularity.desc',
-            'vote_count.gte': '500',
-            without_genres: BANNED_GENRE_PARAM,
-            with_original_language: 'en',
-            page: String(page),
-          }),
-        ),
-      );
-      for (const r of results) {
-        for (const t of r.results ?? []) {
-          const id = Number(t.id);
-          const date = String(t.first_air_date ?? '');
-          items.push({
-            kind: 'media',
-            id: `tv:${id}`,
-            tmdbId: id,
-            mediaType: 'tv',
-            title: String(t.name ?? ''),
-            year: date ? date.slice(0, 4) : '',
-            posterUrl: t.poster_path ? `${IMG_BASE}${t.poster_path}` : undefined,
-          });
-        }
-      }
+    // Fallback to page 1 if a high page ever came back empty
+    const fallbackType: 'movie' | 'tv' = filter === 'tv' ? 'tv' : 'movie';
+    const items = await fetchDiscoverPage(fallbackType, 1);
+    if (items.length === 0) {
+      throw new Error('Not enough titles returned from TMDB.');
     }
-
-    // Deduplicate
-    const unique = Array.from(new Map(items.map((i) => [i.id, i])).values());
-    anchorPoolCache.set(filter, unique);
-    return unique;
+    return items[Math.floor(rng() * items.length)];
   }
 
   async function getMediaCast(media: MediaItem): Promise<CastMemberEntry[]> {
@@ -298,17 +308,23 @@ export function createTmdbProvider(apiKey: string, useProxy = false): DataProvid
     mode: 'tmdb',
 
     async getPair(filter: FilterMode, seed?: string): Promise<[MediaItem, MediaItem]> {
-      const pool = await loadAnchorPool(filter);
-      if (pool.length < 2) {
-        throw new Error('Not enough titles returned from TMDB.');
-      }
       const rng = seed ? seededRandom(seed) : Math.random;
-      const idxA = Math.floor(rng() * pool.length);
-      let idxB = Math.floor(rng() * pool.length);
-      while (idxB === idxA) {
-        idxB = Math.floor(rng() * pool.length);
+      const exclude = seed ? new Set<string>() : new Set<string>(recentIds);
+
+      const first = await pickOneAnchor(filter, rng, exclude);
+      exclude.add(first.id);
+      let second = await pickOneAnchor(filter, rng, exclude);
+
+      // Guard against identical pair
+      for (let i = 0; i < 4 && second.id === first.id; i++) {
+        second = await pickOneAnchor(filter, rng, exclude);
       }
-      return [pool[idxA], pool[idxB]];
+
+      if (!seed) {
+        rememberUsed(first.id);
+        rememberUsed(second.id);
+      }
+      return [first, second];
     },
 
     async searchPeople(query: string): Promise<PersonItem[]> {
